@@ -76,6 +76,15 @@ int moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3(
     const void* weight, const unsigned char* x_q8, float* y,
     int n_rows, int n_blocks, int n_head, int batch);
 
+// KQV v4: 模板化 n_blocks + 2 rows/warp + 完全展开 (v3 优化版)
+//   - n_blocks 编译期已知 → 循环完全展开, 编译器交错内存加载 (提升 ILP)
+//   - 2 rows/warp → 2 个独立累加链 (2x gmem loads in flight)
+//   - 仅支持 n_blocks=8 (v_b) 或 16 (k_b), 其他回退 v3
+// 预期: 64μs (v3) → 25-35μs (v4)
+int moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
+    const void* weight, const unsigned char* x_q8, float* y,
+    int n_rows, int n_blocks, int n_head, int batch);
+
 // Multi-head Q8_0 quantization (strided input)
 // x: [n_head, x_stride] f32 → q: [n_head, n_blocks_q8, 34B]. Nosync.
 int moe_cuda_quantize_q8_0_multi_head(
@@ -1167,6 +1176,18 @@ int moe_cuda_fused_attn_q_a_kv_a_iq4nl(
     float* y_q_a, float* y_kv_a,
     int nrows_q_a, int nrows_kv_a,
     int n_blocks);
+
+// IQ2_S MoE gate+up and down (for Qwen3.6 support)
+int moe_cuda_mmvq_moe_fused_gate_up_silu_iq2s(
+    const void* vgate, const void* vup, const void* vy,
+    const int* expert_indices,
+    float* dst,
+    int n_cols_x, int n_rows, int n_blocks, int n_experts);
+int moe_cuda_mmvq_moe_iq2s(
+    const void* vx, const void* vy,
+    const int* expert_indices, const float* expert_weights,
+    float* y, float* scratch,
+    int n_embd, int n_ff, int n_blocks, int n_experts);
 
 #ifdef __cplusplus
 }

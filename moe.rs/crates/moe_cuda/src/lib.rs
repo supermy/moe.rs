@@ -77,6 +77,11 @@ mod ffi {
             weight: *const c_void, x_q8: *const u8, y: *mut f32,
             n_rows: i32, n_blocks: i32, n_head: i32, batch: i32,
         ) -> i32;
+        // KQV v4: 模板化 n_blocks + 2 rows/warp + 完全展开 (v3 优化版)
+        pub fn moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
+            weight: *const c_void, x_q8: *const u8, y: *mut f32,
+            n_rows: i32, n_blocks: i32, n_head: i32, batch: i32,
+        ) -> i32;
         // Multi-head Q8_0 quantization (strided input)
         pub fn moe_cuda_quantize_q8_0_multi_head(
             x: *const f32, q: *mut u8,
@@ -930,6 +935,20 @@ mod ffi {
             n_blocks: i32,
         ) -> i32;
 
+        // IQ2_S MoE gate+up and down
+        pub fn moe_cuda_mmvq_moe_fused_gate_up_silu_iq2s(
+            vgate: *const c_void, vup: *const c_void, vy: *const c_void,
+            expert_indices: *const i32,
+            dst: *mut f32,
+            n_cols_x: i32, n_rows: i32, n_blocks: i32, n_experts: i32,
+        ) -> i32;
+        pub fn moe_cuda_mmvq_moe_iq2s(
+            vx: *const c_void, vy: *const c_void,
+            expert_indices: *const i32, expert_weights: *const f32,
+            y: *mut f32, scratch: *mut f32,
+            n_embd: i32, n_ff: i32, n_blocks: i32, n_experts: i32,
+        ) -> i32;
+
         // P3.10: Down MoE 2-warp 协作 kernel
         pub fn moe_cuda_mmvq_moe_2w_iq4xs(
             vx: *const c_void, vy: *const c_void, expert_indices: *const i32,
@@ -1287,6 +1306,7 @@ pub enum GpuDType {
     IQ3S,
     IQ4NL,
     IQ4XS,
+    IQ2S,
 }
 
 /// IQ3_XXS 原始块大小与展开后 MMQ 块大小（字节）。
@@ -1473,6 +1493,8 @@ impl GpuQuantWeight {
             | GpuDType::IQ4NL | GpuDType::IQ4XS => {
                 return self.launch_kernel_warp_with_x_offset(x_buf, x_byte_offset, y_buf);
             }
+            // IQ2S: 仅 MoE 批量路径支持 (mmvq_moe_iq2s)，per-row warp kernel 未实现
+            GpuDType::IQ2S => return Err(CudaError::NotAvailable),
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
         Ok(())
@@ -1618,6 +1640,8 @@ impl GpuQuantWeight {
                     self.n_rows as i32, self.n_blocks as i32,
                 )
             },
+            // IQ2S: 仅 MoE 批量路径支持，per-row warp kernel 未实现
+            GpuDType::IQ2S => return Err(CudaError::NotAvailable),
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
         Ok(())
@@ -2028,6 +2052,8 @@ impl GpuQuantWeight {
                 };
                 if err != 0 { return Err(CudaError::Runtime(err)); }
             }
+            // IQ2S: 仅 MoE 批量路径支持，per-row warp kernel 未实现
+            GpuDType::IQ2S => return Err(CudaError::NotAvailable),
         }
         Ok(())
     }
@@ -2236,12 +2262,29 @@ impl GpuQuantWeight {
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
 
+        eprintln!("[KQV_DBG] non-batch: n_rows={} n_blocks={} n_head={} dtype={:?}", self.n_rows, self.n_blocks, self.n_head, self.dtype);
         // Step 2: Q8_0 × Q8_0 DP4A multi-head kernel
-        let err = unsafe {
-            ffi::moe_cuda_dot_q8_0_q8_0_multi_head(
-                weight_ptr, q8_ptr, y_ptr,
-                self.n_rows as i32, self.n_blocks as i32, self.n_head as i32,
-            )
+        // P3.5 KQV dispatch (graph mode decode 路径, batch=1):
+        //   默认走 v4 (batch=1 复用 batch kernel) — 模板化 n_blocks + 2 rows/warp + 完全展开
+        //   MOE_FORCE_V3_KQV=1 → 回退到 non-batch kernel (cross-warp smem reduce, FP/perf 对比)
+        //   n_blocks=8 (v_b) / 16 (k_b) 走 v4 特化路径, 其他 n_blocks 内部回退 v3
+        let force_v3 = std::env::var("MOE_FORCE_V3_KQV")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let err = if force_v3 {
+            unsafe {
+                ffi::moe_cuda_dot_q8_0_q8_0_multi_head(
+                    weight_ptr, q8_ptr, y_ptr,
+                    self.n_rows as i32, self.n_blocks as i32, self.n_head as i32,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
+                    weight_ptr, q8_ptr, y_ptr,
+                    self.n_rows as i32, self.n_blocks as i32, self.n_head as i32, 1,
+                )
+            }
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
         Ok(())
@@ -2278,17 +2321,23 @@ impl GpuQuantWeight {
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
 
-        // P3.5 KQV dispatch: v3 (默认) > v2 > v1
+        eprintln!("[KQV_DBG] batch: n_rows={} n_blocks={} n_head={} batch={} dtype={:?}", self.n_rows, self.n_blocks, self.n_head, batch, self.dtype);
+        // P3.5 KQV dispatch: v4 (默认) > v3 > v2 > v1
         //   v1: 多 warp 协作同一 row + cross-warp smem reduce, 105μs/call
         //   v2: 4 warp 协作同一 row (实测 168μs 退化, 因 sync 增加但 traffic 不减)
-        //   v3: 1 warp/row + 4 rows/block + x smem cache (预期 50-70μs)
+        //   v3: 1 warp/row + 4 rows/block + x smem cache (实测 64μs)
+        //   v4: v3 + 模板化 n_blocks + 2 rows/warp (预期 25-35μs, ILP 优化)
         //   环境变量回退:
         //     MOE_FORCE_V1_KQV=1 → 强制 v1
         //     MOE_FORCE_V2_KQV=1 → 强制 v2 (覆盖 v1)
+        //     MOE_FORCE_V3_KQV=1 → 强制 v3 (覆盖 v4, 用于 FP/性能对比)
         let force_v1 = std::env::var("MOE_FORCE_V1_KQV")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
         let force_v2 = std::env::var("MOE_FORCE_V2_KQV")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let force_v3 = std::env::var("MOE_FORCE_V3_KQV")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
         let err = if force_v2 {
@@ -2305,10 +2354,18 @@ impl GpuQuantWeight {
                     self.n_rows as i32, self.n_blocks as i32, self.n_head as i32, batch as i32,
                 )
             }
-        } else {
-            // 默认路径: v3 — 1 warp/row + x smem cache
+        } else if force_v3 {
             unsafe {
                 ffi::moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3(
+                    weight_ptr, q8_ptr, y_ptr,
+                    self.n_rows as i32, self.n_blocks as i32, self.n_head as i32, batch as i32,
+                )
+            }
+        } else {
+            // 默认路径: v4 — 模板化 n_blocks + 2 rows/warp + 完全展开
+            // n_blocks=8/16 走特化路径, 其他 n_blocks 内部回退 v3
+            unsafe {
+                ffi::moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
                     weight_ptr, q8_ptr, y_ptr,
                     self.n_rows as i32, self.n_blocks as i32, self.n_head as i32, batch as i32,
                 )
@@ -2365,6 +2422,25 @@ impl GpuQuantWeight {
     ) -> Result<(), CudaError> {
         let err = unsafe {
             ffi::moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3(
+                weight.ptr() as *const c_void,
+                x_q8.ptr() as *const u8,
+                y.ptr() as *mut f32,
+                n_rows as i32, n_blocks as i32, n_head as i32, batch as i32,
+            )
+        };
+        if err != 0 { return Err(CudaError::Runtime(err)); }
+        Ok(())
+    }
+
+    /// P3.5 KQV v4 直接调用 (测试用): 仅 dot kernel, 不含量化
+    /// 模板化 n_blocks + 2 rows/warp + 完全展开
+    #[cfg(not(cpu_only))]
+    pub fn dot_q8_0_q8_0_multi_head_batch_v4_raw(
+        weight: &CudaBuffer, x_q8: &CudaBuffer, y: &CudaBuffer,
+        n_rows: usize, n_blocks: usize, n_head: usize, batch: usize,
+    ) -> Result<(), CudaError> {
+        let err = unsafe {
+            ffi::moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
                 weight.ptr() as *const c_void,
                 x_q8.ptr() as *const u8,
                 y.ptr() as *mut f32,
@@ -5263,6 +5339,26 @@ pub fn mmvq_moe_down_qw(
                 )
             }
         }
+        GpuDType::IQ2S => {
+            #[cfg(not(cpu_only))]
+            {
+                let err = unsafe {
+                    ffi::moe_cuda_mmvq_moe_iq2s(
+                        down_w.buffer.ptr() as *const c_void,
+                        act_q8_buf.ptr() as *const c_void,
+                        expert_indices_buf.ptr() as *const i32,
+                        expert_weights_buf.ptr() as *const f32,
+                        out_buf.ptr() as *mut f32,
+                        scratch_buf.ptr() as *mut f32,
+                        n_embd as i32, n_ff as i32, down_w.n_blocks() as i32, n_experts as i32,
+                    )
+                };
+                if err != 0 { return Err(CudaError::Runtime(err)); }
+                Ok(())
+            }
+            #[cfg(cpu_only)]
+            { Err(CudaError::NotAvailable) }
+        }
         _ => Err(CudaError::NotAvailable),
     }
 }
@@ -6280,6 +6376,25 @@ pub fn mmvq_moe_fused_gate_up_silu_qw(
             &gate_w.buffer, &up_w.buffer, x_q8_buf, expert_indices_buf, out_buf,
             n_cols_x, n_rows, n_blocks, n_experts,
         ),
+        GpuDType::IQ2S => {
+            #[cfg(not(cpu_only))]
+            {
+                let err = unsafe {
+                    ffi::moe_cuda_mmvq_moe_fused_gate_up_silu_iq2s(
+                        gate_w.buffer.ptr() as *const c_void,
+                        up_w.buffer.ptr() as *const c_void,
+                        x_q8_buf.ptr() as *const c_void,
+                        expert_indices_buf.ptr() as *const i32,
+                        out_buf.ptr() as *mut f32,
+                        n_cols_x as i32, n_rows as i32, n_blocks as i32, n_experts as i32,
+                    )
+                };
+                if err != 0 { return Err(CudaError::Runtime(err)); }
+                Ok(())
+            }
+            #[cfg(cpu_only)]
+            { Err(CudaError::NotAvailable) }
+        }
         _ => Err(CudaError::NotAvailable),
     }
 }

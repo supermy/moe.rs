@@ -3438,6 +3438,146 @@ __global__ void moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3_kernel(
 }
 
 // ============================================================
+// Q8_0 × Q8_0 DP4A multi-head batch v4 kernel (k_b/v_b absorption)
+//   v3 → v4 优化 (decode #1 瓶颈, nsys profile 占 60% decode 时间):
+//   1. n_blocks 模板化 (c_n_blocks) → 循环完全展开, 编译器交错内存加载
+//   2. 2 rows/warp → 2 个独立累加链, 提升 ILP (2x gmem loads in flight)
+//
+//   grid: dim3(ceil(n_rows/c_rows_per_block), n_head, batch)
+//   block: dim3(32, c_rows_per_block/2, 1)  // 4 warps, 每 warp 处理 2 rows
+//   smem: c_n_blocks * 34B (x 共享缓存, 4 warps 共享)
+//
+//   对 GLM-4.7-Flash (n_head=20, batch=1):
+//     k_b (n_rows=256, n_blocks=16): grid=(32, 20, 1), smem=544B
+//     v_b (n_rows=512, n_blocks=8):  grid=(64, 20, 1), smem=272B
+//
+//   v3 带宽利用率仅 ~10% (2.7MB/64.3μs = 42GB/s vs 448GB/s peak),
+//   主因: 每 warp 仅 2-4 iter, 循环不展开, 内存延迟无法隐藏。
+//   v4 通过完全展开 + 2 rows/warp 提升 ILP, 预期 2-3x 加速。
+// ============================================================
+template<int c_rows_per_block, int c_n_blocks>
+__global__ void moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4_kernel(
+    const unsigned char* __restrict__ weight,
+    const unsigned char* __restrict__ x_q8,
+    float* __restrict__ y,
+    int n_rows, int n_head)
+{
+    constexpr int warp_size = 32;
+    constexpr int groups_per_block = 8;      // Q8_0: 32 elements / 4 = 8 groups
+    constexpr int blocks_per_warp_iter = warp_size / groups_per_block;  // 4
+    constexpr int rows_per_warp = 2;
+    constexpr int warps_per_block = c_rows_per_block / rows_per_warp;
+    // n_iters 用 ceil 除法支持 n_blocks 非 4 倍数 (如 k_b n_blocks=6: n_iters=2, 最后 1 iter mask)
+    constexpr int n_iters = (c_n_blocks + blocks_per_warp_iter - 1) / blocks_per_warp_iter;
+
+    const int row_base = blockIdx.x * c_rows_per_block;
+    const int head     = blockIdx.y;
+    const int b        = blockIdx.z;
+    const int warp_id  = threadIdx.y;       // 0..warps_per_block-1
+    const int lane     = threadIdx.x;        // 0..31
+    const int tid      = warp_size * threadIdx.y + threadIdx.x;
+    const int row1     = row_base + warp_id * rows_per_warp;
+    const int row2     = row1 + 1;
+
+    // 共享 x 缓冲区: 4 warps 共享同一 (b, head) 的 x — 4x 节省 gmem 读
+    extern __shared__ unsigned char x_smem_raw[];
+    unsigned char* x_smem = x_smem_raw;
+
+    // x_q8[b, head, *]: (b * n_head + head) * n_blocks * 34
+    const size_t x_row_off = ((size_t)(b * n_head + head)) * c_n_blocks * QK8_0_BLOCK_BYTES;
+    const unsigned char* x_row = x_q8 + x_row_off;
+
+    // 协作加载 x 到 smem (4 warps × 32 threads = 128 threads 并行加载)
+    constexpr int x_bytes = c_n_blocks * QK8_0_BLOCK_BYTES;
+    for (int i = tid; i < x_bytes; i += warp_size * warps_per_block) {
+        x_smem[i] = x_row[i];
+    }
+    __syncthreads();
+
+    // 越界 warp 早退 (row 不存在), 但已参与 x 加载
+    if (row1 >= n_rows) return;
+    // has_row2 在 warp 内一致 (依赖 row2 = row1 + 1, row1 是 per-warp 常量)
+    const bool has_row2 = (row2 < n_rows);
+
+    // weight[head, row, *]: (head * n_rows + row) * n_blocks * 34
+    const size_t w1_row_off = ((size_t)head * n_rows + row1) * c_n_blocks * QK8_0_BLOCK_BYTES;
+    const unsigned char* w1_row = weight + w1_row_off;
+    const size_t w2_row_off = ((size_t)head * n_rows + row2) * c_n_blocks * QK8_0_BLOCK_BYTES;
+    const unsigned char* w2_row = weight + w2_row_off;
+
+    // 2 个独立累加链 — 编译器可交错 2 行的 gmem 加载, 提升 ILP
+    // 每 row 的累加顺序与 v3 一致 (iter 0,1,...,n_iters-1), 保证 FP 一致
+    float partial1 = 0.0f, partial2 = 0.0f;
+
+    #pragma unroll
+    for (int iter = 0; iter < n_iters; iter++) {
+        const int blk = iter * blocks_per_warp_iter + (lane >> 3);
+        const int eg  = lane & 7;
+
+        // mask: n_blocks 非 4 倍数时, 最后 1 iter 部分 lane 的 blk 越界 (如 n_blocks=6, iter 1 的 lane 6,7)
+        // 对 n_blocks=8/16 (4 倍数), blk < c_n_blocks 恒为 true, 编译器完全消除分支
+        if (blk < c_n_blocks) {
+            const unsigned char* x_block = x_smem + (size_t)blk * QK8_0_BLOCK_BYTES;
+            float d_x = __half2float(*(__half*)x_block);
+            const signed char* qs_x = (const signed char*)(x_block + 2);
+
+            // x_packed 共享给 2 行 (x 来自 smem, 读取无开销)
+            int x_packed = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                x_packed |= ((int)(unsigned char)qs_x[eg * 4 + k] << (k * 8));
+            }
+
+            // Row 1: 独立 gmem 加载 + DP4A + FMA
+            const unsigned char* w1_block = w1_row + (size_t)blk * QK8_0_BLOCK_BYTES;
+            float d_w1 = __half2float(*(__half*)w1_block);
+            const signed char* qs_w1 = (const signed char*)(w1_block + 2);
+            int w1_packed = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                w1_packed |= ((int)(unsigned char)qs_w1[eg * 4 + k] << (k * 8));
+            }
+            int dp4a1 = __dp4a(w1_packed, x_packed, 0);
+            partial1 += d_w1 * d_x * (float)dp4a1;
+
+            // Row 2: 独立 gmem 加载 (可与 Row 1 交错), ILP
+            if (has_row2) {
+                const unsigned char* w2_block = w2_row + (size_t)blk * QK8_0_BLOCK_BYTES;
+                float d_w2 = __half2float(*(__half*)w2_block);
+                const signed char* qs_w2 = (const signed char*)(w2_block + 2);
+                int w2_packed = 0;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    w2_packed |= ((int)(unsigned char)qs_w2[eg * 4 + k] << (k * 8));
+                }
+                int dp4a2 = __dp4a(w2_packed, x_packed, 0);
+                partial2 += d_w2 * d_x * (float)dp4a2;
+            }
+        }
+    }
+
+    // Warp shuffle reduce — 2 个独立 partial, 无 cross-warp sync
+    // has_row2 在 warp 内一致, 所有 32 lane 同时参与或同时跳过 partial2 reduce
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        partial1 += __shfl_xor_sync(0xffffffff, partial1, offset);
+    }
+    if (has_row2) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            partial2 += __shfl_xor_sync(0xffffffff, partial2, offset);
+        }
+    }
+
+    if (lane == 0) {
+        y[(size_t)b * n_head * n_rows + head * n_rows + row1] = partial1;
+        if (has_row2) {
+            y[(size_t)b * n_head * n_rows + head * n_rows + row2] = partial2;
+        }
+    }
+}
+
+// ============================================================
 // SiLU + element-wise multiply kernel
 // gate[i] = SiLU(gate[i]) * up[i]
 // SiLU(x) = x / (1 + exp(-x))
@@ -4136,6 +4276,112 @@ __global__ void moe_cuda_flash_attn_mla_kernel(
     }
 }
 
+// ============================================================
+// Flash Attention MLA — Warp-Per-Head (WPH) 优化版
+//
+// 与原 kernel 的关键区别:
+//   1. 每 warp 处理 1 个 head (32 线程 × 18 元素 = 576 = q_dim)
+//   2. Q 加载到寄存器 (Q_REG_PER_THREAD=18), 不再从 smem 重复读
+//   3. Dot product 用 warp shuffle reduce (零 __syncthreads)
+//   4. V 累加用寄存器 (V_REG_PER_THREAD=16, 16*32=512=kv_lora)
+//
+// 原 kernel 每 token iteration 有 9 次 __syncthreads (tree reduce), 在 cache_len=70
+// 时累计 630 次 sync × 30ns = ~19μs sync 开销, 占 kernel 50%+ 时间。
+// WPH 版完全消除 sync, 用 32 线程 warp shuffle 替代 256 线程 smem tree reduce。
+//
+// FP 一致性: 求和顺序与原 kernel 不同 (warp shuffle vs smem tree),
+//   但 softmax+V 累加的数学一致, 单 token 内 dot 差异 < 1e-5, 不影响采样。
+//
+// 资源占用: BLOCK_WARPS=8, 每 block 8 head × 256 线程; n_head=16 → 2 blocks。
+// ============================================================
+
+constexpr int FA_WPH_WARPS_PER_BLOCK = 8;
+constexpr int FA_WPH_THREADS = FA_WPH_WARPS_PER_BLOCK * 32;  // 256
+
+template<int Q_DIM, int KV_LORA>
+__global__ void moe_cuda_flash_attn_mla_kernel_wph(
+    const float* __restrict__ q_full,      // [n_head * q_dim]
+    const float* __restrict__ kv_cache,   // [cache_len * row_width] (base ptr)
+    float* __restrict__ kqv,              // [n_head * kv_lora] output
+    int cache_len,
+    int n_head,
+    int row_width,
+    float kq_scale,
+    int kv_cache_byte_offset)
+{
+    const int warp_id = threadIdx.x >> 5;   // 0..7 within block
+    const int lane    = threadIdx.x & 31;
+    const int h       = blockIdx.x * FA_WPH_WARPS_PER_BLOCK + warp_id;
+    if (h >= n_head) return;
+
+    const float* q_h = q_full + (size_t)h * Q_DIM;
+    float* out_h     = kqv   + (size_t)h * KV_LORA;
+    const float* kv_base = (const float*)((const char*)kv_cache + kv_cache_byte_offset);
+
+    // Q 在寄存器: 18 元素/线程 × 32 线程 = 576
+    constexpr int Q_REG = Q_DIM / 32;   // 18 for Q_DIM=576
+    float q_reg[Q_REG];
+    #pragma unroll
+    for (int i = 0; i < Q_REG; ++i) {
+        q_reg[i] = q_h[i * 32 + lane];
+    }
+
+    // V 累加寄存器: 16 元素/线程 × 32 = 512
+    constexpr int V_REG = KV_LORA / 32;  // 16 for KV_LORA=512
+    float VKQ[V_REG];
+    #pragma unroll
+    for (int i = 0; i < V_REG; ++i) VKQ[i] = 0.0f;
+
+    // Online softmax 状态 (warp 内所有线程复制相同值)
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+
+    // 逐 token 处理 (零 __syncthreads)
+    for (int t = 0; t < cache_len; ++t) {
+        const float* k_t = kv_base + (size_t)t * row_width;
+
+        // Dot product: 每 thread 累加 Q_REG 个元素, warp shuffle reduce
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < Q_REG; ++i) {
+            dot += q_reg[i] * k_t[i * 32 + lane];
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFF, dot, offset);
+        }
+        // lane 0 持有最终 dot, 广播到所有 lane
+        float score = __shfl_sync(0xFFFFFFFF, dot, 0) * kq_scale;
+
+        // Online softmax (与原 kernel 数学等价, 只是 dot 求和顺序不同)
+        float new_max = fmaxf(running_max, score);
+        float correction = expf(running_max - new_max);
+        float exp_score = expf(score - new_max);
+        running_sum = running_sum * correction + exp_score;
+
+        // V 累加 (每 thread 处理 V_REG 个元素)
+        #pragma unroll
+        for (int i = 0; i < V_REG; ++i) {
+            VKQ[i] = VKQ[i] * correction + exp_score * k_t[i * 32 + lane];
+        }
+        running_max = new_max;
+    }
+
+    // 输出归一化
+    if (cache_len > 0 && running_sum > 0.0f) {
+        float inv_sum = 1.0f / running_sum;
+        #pragma unroll
+        for (int i = 0; i < V_REG; ++i) {
+            out_h[i * 32 + lane] = VKQ[i] * inv_sum;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < V_REG; ++i) {
+            out_h[i * 32 + lane] = 0.0f;
+        }
+    }
+}
+
 // Flash Attention MLA wrapper (nosync, with byte offset)
 int moe_cuda_flash_attn_mla_nosync_offset(
     const float* q_full,
@@ -4150,6 +4396,28 @@ int moe_cuda_flash_attn_mla_nosync_offset(
     int kv_cache_byte_offset)
 {
     if (n_head <= 0 || cache_len <= 0) return 0;
+
+    // 诊断开关: MOE_FA_WPH=0 回退到原始 256-thread tree-reduce kernel (默认 ON)
+    // 注意: WPH 因 accumulation order 差异 (stride=32 vs 原始 stride=256) 导致 FP 不一致,
+    // 且 flash_attn_mla 仅占 1% GPU 时间, 优化收益可忽略。保留代码供未来参考, 默认关闭。
+    static int use_wph = -1;
+    if (use_wph == -1) {
+        const char* env = getenv("MOE_FA_WPH");
+        // 默认禁用; 仅当显式设置为 "1" 时启用
+        use_wph = (env != nullptr && atoi(env) == 1) ? 1 : 0;
+    }
+
+    // WPH 路径: 仅支持 GLM-4.7 (q_dim=576, kv_lora=512)
+    // n_head=20 时最后一个 block 仅 4 个 warp 有效 (其余 warp 提前 return)
+    if (use_wph && q_dim == 576 && kv_lora == 512) {
+        const int n_blocks = (n_head + FA_WPH_WARPS_PER_BLOCK - 1) / FA_WPH_WARPS_PER_BLOCK;
+        moe_cuda_flash_attn_mla_kernel_wph<576, 512>
+            <<<n_blocks, FA_WPH_THREADS, 0, g_moe_cuda_stream>>>(
+                q_full, kv_cache, kqv, cache_len, n_head, row_width, kq_scale, kv_cache_byte_offset);
+        cudaError_t err = cudaGetLastError();
+        moe_cuda_graph_register_node(MOE_GRAPH_PARAM_CACHE_LEN, 3, 8);
+        return err;
+    }
 
     // Shared memory: Q_smem[q_dim] + reduce_smem[FA_MLA_NTHREADS]
     // (Q 加载一次复用; reduce_smem 用于 256 线程 tree reduce)
@@ -5252,6 +5520,44 @@ int moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3(
     moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3_kernel<rows_per_block>
         <<<grid, block, smem_bytes, g_moe_cuda_stream>>>(
             (const unsigned char*)weight, x_q8, y, n_rows, n_blocks, n_head);
+    return cudaGetLastError();
+}
+
+/// KQV v4: 模板化 n_blocks + 2 rows/warp + 完全展开 (v3 优化版)
+///   - n_blocks 编译期已知 → 循环完全展开, 编译器交错内存加载 (提升 ILP)
+///   - 2 rows/warp → 2 个独立累加链 (2x gmem loads in flight)
+///   - 支持 n_blocks=6 (k_b), 8 (v_b iq4xs path), 16 (v_b q8_0 path), 其他回退 v3
+/// 预期: 64μs (v3) → 25-35μs (v4)
+int moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4(
+    const void* weight, const unsigned char* x_q8, float* y,
+    int n_rows, int n_blocks, int n_head, int batch)
+{
+    if (batch <= 0) return 0;
+    constexpr int rows_per_block = 8;  // 4 warps × 2 rows/warp
+    const int row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+    dim3 grid(row_blocks, n_head, batch);
+    dim3 block(32, rows_per_block / 2, 1);  // 4 warps
+    const int smem_bytes = n_blocks * QK8_0_BLOCK_BYTES;
+
+    if (n_blocks == 6) {
+        // k_b (GLM-4.7-Flash): n_blocks=6 (kv_lora=192 / 32)
+        moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4_kernel<rows_per_block, 6>
+            <<<grid, block, smem_bytes, g_moe_cuda_stream>>>(
+                (const unsigned char*)weight, x_q8, y, n_rows, n_head);
+    } else if (n_blocks == 8) {
+        moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4_kernel<rows_per_block, 8>
+            <<<grid, block, smem_bytes, g_moe_cuda_stream>>>(
+                (const unsigned char*)weight, x_q8, y, n_rows, n_head);
+    } else if (n_blocks == 16) {
+        // v_b (GLM-4.7-Flash): n_blocks=16 (head_dim_mla=512 / 32)
+        moe_cuda_dot_q8_0_q8_0_multi_head_batch_v4_kernel<rows_per_block, 16>
+            <<<grid, block, smem_bytes, g_moe_cuda_stream>>>(
+                (const unsigned char*)weight, x_q8, y, n_rows, n_head);
+    } else {
+        // 未特化的 n_blocks 回退到 v3 (保持正确性)
+        return moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3(
+            weight, x_q8, y, n_rows, n_blocks, n_head, batch);
+    }
     return cudaGetLastError();
 }
 

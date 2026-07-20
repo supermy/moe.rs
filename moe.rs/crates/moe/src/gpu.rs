@@ -267,6 +267,7 @@ fn to_gpu_dtype(dtype: GgufDType) -> Option<GpuDType> {
         GgufDType::IQ3S => Some(GpuDType::IQ3S),
         GgufDType::IQ4NL => Some(GpuDType::IQ4NL),
         GgufDType::IQ4XS => Some(GpuDType::IQ4XS),
+        GgufDType::IQ2S => Some(GpuDType::IQ2S),
         _ => None,
     }
 }
@@ -4205,7 +4206,7 @@ fn moe_forward_gpu(
         // Q4K/Q5K/Q6K/Q8_0 保持原有 DP4A batch fused 路径（性能更优）。
         let gate_dtype = gate_full.dtype();
         let use_iq_path = matches!(gate_dtype,
-            GpuDType::IQ3XXS | GpuDType::IQ3S | GpuDType::IQ4NL | GpuDType::IQ4XS);
+            GpuDType::IQ3XXS | GpuDType::IQ3S | GpuDType::IQ4NL | GpuDType::IQ4XS | GpuDType::IQ2S);
 
         if use_iq_path {
                 eprintln!("[MOE-FFN-DEBUG] L{} IQ path: gate={:?} down={:?} has_mmq_gate={}",
@@ -4222,7 +4223,7 @@ fn moe_forward_gpu(
             //   MMQ 用 [0 .. top_k * n_ff_exp] 存 act = SiLU(gate)*up
             // expert_batch_y_buf [top_k * n_embd] f32: down 输出
             let down_is_iq = matches!(down_full.dtype(),
-                GpuDType::IQ3XXS | GpuDType::IQ3S | GpuDType::IQ4NL | GpuDType::IQ4XS);
+                GpuDType::IQ3XXS | GpuDType::IQ3S | GpuDType::IQ4NL | GpuDType::IQ4XS | GpuDType::IQ2S);
 
             // IQ3_XXS 默认不走 MMQ batch 路径，decode 优先使用 MMVQ 保证数值稳定。
             // 单元测试 test_iq3xxs_cpu_vs_gpu_mmq 已通过，可通过 MOE_IQ3XXS_MMQ=1 实验性启用。
@@ -4340,8 +4341,8 @@ fn moe_forward_gpu(
             //   3) MMQ 大批次路径 (gate/down 都支持 MMQ, IQ3XS/IQ4XS).
             //   4) IQ4_NL gate/up 或 down=IQ4_NL: 5-launch batch MMVQ fallback.
             //   5) down 非 IQ (Q4K/Q5K/Q6K/Q8_0): per-expert CPU/GPU fallback.
-            let p0_gate_dtypes = [GpuDType::IQ3XXS, GpuDType::IQ3S, GpuDType::IQ4XS];
-            let p0_down_dtypes = [GpuDType::IQ3XXS, GpuDType::IQ3S, GpuDType::IQ4XS];
+            let p0_gate_dtypes = [GpuDType::IQ3XXS, GpuDType::IQ3S, GpuDType::IQ4XS, GpuDType::IQ2S];
+            let p0_down_dtypes = [GpuDType::IQ3XXS, GpuDType::IQ3S, GpuDType::IQ4XS, GpuDType::IQ2S];
             let gate_d = gate_full.dtype();
             let up_d = up_full.dtype();
             let down_d = down_full.dtype();

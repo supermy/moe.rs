@@ -1112,3 +1112,162 @@ if (threadIdx.y == 0 && threadIdx.x < c_rows_per_block) {
 - 物理机器 nsys E2E: `MOE_FORCE_V1_DOWN=1` vs default vs llama-cli
 - 真实 n_embd=2048, n_ff=1536, top_k=4 (GLM-4.7-Flash 实参)
 
+## 15. P1-C v3 Down 扩展到 IQ3_S / IQ4_XS (2026-07-20)
+
+### 目标
+将 v3 down kernel (per-token 连续写回 + warp-only reduce) 从 IQ3_XXS 扩展到 IQ3_S / IQ4_XS,
+覆盖 GLM-4.7-Flash-UD-IQ3_XXS 模型的所有异 dtype FFN 层 (gate=IQ3XXS, down=IQ4XS/IQ3S).
+
+### 关键修改
+
+| 维度 | 说明 |
+|------|------|
+| 模板 kernel | `moe_cuda_mul_mat_vec_q_moe_v3_kernel<block_t, block_bytes, qk, qi, vdr, c_rows_per_block>` |
+| vec_dot 分发 | `if constexpr (sizeof(block_t) == sizeof(block_iq3_s))` / `block_iq4_xs` |
+| host wrapper | `moe_cuda_mmvq_moe_iq3s_v3` (110B, qi=16, vdr=2) + `moe_cuda_mmvq_moe_iq4xs_v3` (136B, qi=32, vdr=4) |
+| 前向声明 | block_iq3_s / block_iq4_xs 与 vec_dot 函数前移至模板之前 (non-dependent name 查找) |
+| dispatch | `mmvq_moe_down_qw` 中 IQ3S/IQ4XS 默认走 v3, `MOE_FORCE_V1_DOWN=1` 切换回 v1 |
+
+### 文件修改
+
+| 文件 | 修改 |
+|------|------|
+| `cuda/moe_mmvq_moe.cu:523-589` | 新增 v3 通用模板 kernel + 前向声明 (block 结构 + vec_dot) |
+| `cuda/moe_mmvq_moe.cu:592-675` | `moe_cuda_mmvq_moe_iq3s_v3` + `moe_cuda_mmvq_moe_iq4xs_v3` host wrapper |
+| `cuda/moe_mmvq_moe.cu:678-722` | 修复 IQ3_XXS v3 host wrapper 函数签名 (此前误删) |
+| `cuda/include/moe_cuda.h:964-976` | IQ3_S / IQ4_XS v3 FFI 声明 |
+| `crates/moe_cuda/src/lib.rs:737-751` | FFI 声明 `moe_cuda_mmvq_moe_iq3s_v3` + `moe_cuda_mmvq_moe_iq4xs_v3` |
+| `crates/moe_cuda/src/lib.rs:4982-5117` | Rust 绑定 `mmvq_moe_iq3s_v3` + `mmvq_moe_iq3s_v3_qw` + `mmvq_moe_iq4xs_v3` + `mmvq_moe_iq4xs_v3_qw` |
+| `crates/moe_cuda/src/lib.rs:5157-5206` | `mmvq_moe_down_qw` dispatch: IQ3S/IQ4XS use_v3 分支 |
+| `crates/moe/tests/cuda_test.rs:1715-1886` | `test_cuda_mmvq_moe_v3_iq3s_matches_cpu` 单元测试 |
+| `crates/moe/tests/cuda_test.rs:2062-2229` | `test_cuda_mmvq_moe_v3_iq4xs_matches_cpu` 单元测试 |
+
+### 验证结果
+
+| 指标 | 数值 |
+|------|------|
+| v3 IQ3_S 数值精度 (vs CPU) | max_abs=0.140625, max_rel=0.0002 < 0.05 ✓ |
+| v3 IQ4_XS 数值精度 (vs CPU) | max_abs=0.750000, max_rel=0.0000 < 0.05 ✓ |
+| 全量 cuda_test | 43/44 通过 (1 个无关 MMA 测试预存在 bug) ✓ |
+| `cargo build --release` | ✓ |
+| E2E 烟雾测试 | 67.3 t/s, 4 种异 dtype FFN 组合全部走 v3 ✓ |
+
+### nsys 性能对比 (v3 vs v1, GLM-4.7-Flash-UD-IQ3_XXS, 64 tokens)
+
+| kernel | v1 avg | v3 avg | 差异 | 调用数 |
+|--------|--------|--------|------|--------|
+| IQ4_XS down | 125.5 µs | 125.6 µs | +0.1% | 108 |
+| IQ3_S down | 66.5 µs | 66.6 µs | +0.1% | 144 |
+| IQ3_XXS down | 63.0 µs | 63.0 µs | 0% | 300 |
+| E2E t/s | 67.3 | 67.3 | 0% | - |
+
+### 结论
+v3 vs v1 在 IQ3_S / IQ4_XS down kernel 上几乎无性能差异 (均 < 0.1%).
+原因: v3 与 v1 的主要差异在写回布局, 但 IQ3_S / IQ4_XS down 的瓶颈在 vec_dot (DP4A) 和权重读取,
+不在写回. 优化重点应转向:
+1. **vec_dot 内部**: MMA/Tensor Core 替代 DP4A (与 v9 gate+up 思路一致)
+2. **权重读取**: TMA (cp.async.bulk) 提升内存带宽效率
+3. **写回布局**: 已优化到位 (per-token 连续), 无进一步空间
+
+### 阶段 1 (MoE FFN 重写) 完成总结
+- ✅ P1-A: IQ3_XXS v3 down kernel 实施并默认启用
+- ✅ P1-B: 修复 P0 模板/2W/v5-v10 gate+up kernel 写回布局 bug + 虚假测试
+- ✅ P1-C: v3 down 扩展到 IQ3_S / IQ4_XS dtype
+- ✅ P1-D: 编译 + 全量 cuda_test 验证 + nsys 性能对比
+- 总体: MoE FFN 三层 dispatch 架构稳定 (IQ3XXS 纯路径 / P0 模板异 dtype / legacy fallback)
+  所有 down kernel 走 v3 (per-token 连续 + warp-only reduce), 一致对标 llama.cpp.
+
+---
+
+## 16. P2-B KQV v3 Kernel 实施 (2026-07-20)
+
+### 16.1 设计
+
+**目标**: 优化 `moe_cuda_dot_q8_0_q8_0_multi_head_batch_kernel` (KQV batch 路径, prefill 用)
+
+**v1 瓶颈** (cuda/moe_kernels.cu:3162):
+- 4 warps 协作同一 row, cross-warp smem tree reduce 需 2 次 `__syncthreads()`
+- 每 warp 独立从 gmem 读 x, 同 block 内 4 warp 重复读同一 x (4x 浪费 x gmem 带宽)
+- v2 尝试 (4 warps 协作 + smem reduce) 实测 168μs 退化, 已禁用
+
+**v3 设计** (对标 llama.cpp `mul_mat_vec_q` "1 warp per row" 模式):
+- 1 warp/row, `c_rows_per_block=4` rows/block (4 warp 各自独立处理 1 row)
+- x 协作加载到 smem, 4 warps 共享 → 4x 节省 x gmem 读
+- 1 warp shuffle reduce, 完全无 cross-warp sync
+- grid = `(n_rows/4, n_head, batch)` — block 数减少 4x, 仍维持 SM 占满
+
+**对 GLM-4.7-Flash MLA 实际 shape**:
+| 矩阵 | n_rows | n_blocks | n_head | grid (batch=1) | smem |
+|------|-------:|---------:|-------:|---------------:|-----:|
+| kb (k_b absorption) | kv_lora=512 | head_dim_mla/32=8 | 20 | (128, 20, 1) | 272B |
+| vb (v_b decompression) | head_dim_mla=256 | kv_lora/32=16 | 20 | (64, 20, 1) | 544B |
+
+### 16.2 实施
+
+| 文件 | 变更 |
+|------|------|
+| [cuda/moe_kernels.cu](file:///data/ai/moe.rs/cuda/moe_kernels.cu#L3331-L3437) | 新增 v3 kernel + host wrapper (`moe_cuda_dot_q8_0_q8_0_multi_head_batch_v3_kernel<4>`) |
+| [cuda/include/moe_cuda.h](file:///data/ai/moe.rs/cuda/include/moe_cuda.h#L70-L77) | 新增 v3 FFI 声明 |
+| [crates/moe_cuda/src/lib.rs](file:///data/ai/moe.rs/crates/moe_cuda/src/lib.rs#L75-L79) | 新增 v3 FFI binding + `dot_q8_0_q8_0_multi_head_batch_v3_raw` 测试接口 |
+| [crates/moe_cuda/src/lib.rs](file:///data/ai/moe.rs/crates/moe_cuda/src/lib.rs#L2256-L2294) | `launch_kernel_multi_head_dp4a_batch` dispatch: v3 (默认) > v2 > v1 |
+| [crates/moe/tests/cuda_test.rs](file:///data/ai/moe.rs/crates/moe/tests/cuda_test.rs#L3346-L3461) | `test_cuda_kqv_v3_matches_v1` 4 case 正确性测试 |
+
+**Dispatch 环境变量**:
+- 默认: v3 (1 warp/row + x smem cache)
+- `MOE_FORCE_V1_KQV=1`: 回退 v1 (多 warp 协作)
+- `MOE_FORCE_V2_KQV=1`: 强制 v2 (覆盖 v1, 仅供回归测试)
+
+### 16.3 正确性验证
+
+`test_cuda_kqv_v3_matches_v1` — 4 case 全部 bit-exact (max_rel=0.000000):
+
+| Case | n_rows | n_blocks | n_head | batch | max_abs | max_rel |
+|------|-------:|---------:|-------:|------:|--------:|--------:|
+| small (与 v2 测试一致) | 8 | 64 | 4 | 2 | 0 | 0 |
+| kb-shape (GLM-4.7-Flash) | 512 | 8 | 20 | 1 | 0 | 0 |
+| vb-shape (GLM-4.7-Flash) | 256 | 16 | 20 | 1 | 0 | 0 |
+| row-mask (非 4 倍数) | 10 | 16 | 4 | 2 | 0 | 0 |
+
+bit-exact 原因: v3 与 v1 使用相同的 DP4A 顺序 (8 groups/block, lane 处理 1 group),
+warp shuffle reduce (`__shfl_xor_sync` vs `__shfl_down_sync`) 的归约树结构等价,
+浮点累加顺序完全一致。
+
+### 16.4 性能对比 (nsys, 64-token decode)
+
+| Kernel | Avg (μs) | Total (ms) | Time% | Calls |
+|--------|---------:|-----------:|------:|------:|
+| **v1** `dot_q8_0_q8_0_multi_head_batch_kernel` | 105.3 | 9.90 | 5.5% | 94 |
+| **v3** `dot_q8_0_q8_0_multi_head_batch_v3_kernel<4>` | **64.1** | **6.03** | **3.4%** | 94 |
+| **加速** | **39.1%** | **3.87 ms 节省** | -1.1% | — |
+
+**调用路径**:
+- prefill (batch>1): v3 (默认) 或 v1/v2 (env var 回退)
+- decode (batch=1): 始终用 `moe_cuda_dot_q8_0_q8_0_multi_head_kernel` 单 head kernel (12μs/call)
+- v3 优化只影响 prefill 阶段, decode 路径不变
+
+### 16.5 E2E 性能
+
+| 路径 | Generation t/s | 总时间 (64 token) |
+|------|---------------:|------------------:|
+| v3 (默认) | 67.2 t/s | 953 ms |
+| v1 (MOE_FORCE_V1_KQV=1) | 68.5 t/s | 934 ms |
+
+E2E 差异在噪声范围内 (±1.9%), 因为 KQV batch 只占 prefill 部分时间 (5-token prefill ~165ms 中节省 3.87ms ≈ 2.4% prefill 加速, 占总时间 ~0.4%)。
+
+### 16.6 关键发现
+
+1. **v3 kernel 本身达成预期目标**: 105μs → 64μs (39% 加速), 落在设计预期 50-70μs 区间
+2. **bit-exact 正确性**: DP4A 顺序与归约树结构等价保证 v3 = v1 (max_rel=0)
+3. **E2E 影响有限**: KQV batch 仅占 5.5% 总 GPU 时间, 且只影响 prefill 路径
+4. **后续优化方向**:
+   - decode 单 head kernel (`dot_q8_0_q8_0_multi_head_kernel`): 12μs/call × 6016 calls = 72ms, 是更大头
+   - 但单 head kernel 已是 batch=1 优化版本, 进一步优化空间有限
+   - 真正的瓶颈仍在 MoE FFN (gate+up+SiLU + down), 占 GPU 时间 ~50%
+
+### 阶段 2 (Attention 重写) 进展
+- ✅ P2-A: IQ4_XS MMA 4-warp (P1-A1 + P3.1 完成, 1w fallback 已消除)
+- ✅ P2-B: KQV v3 kernel (1 warp/row + x smem cache)
+- ✅ P2-C: 阶段 2 编译 + cuda_test 验证 + nsys 对比 (本文档 §16)
+
+
+

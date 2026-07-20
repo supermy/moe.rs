@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 #include <cuda_pipeline.h>
 #include <cstdint>
+#include "include/iq2s_grid.h"  // IQ2_S grid table (1024 uint64_t)
 
 // ============================================================
 // 类型定义 — 最小化 IQ3_XXS 需要的 block_q8_1 / block_iq3_xxs
@@ -43,6 +44,15 @@ typedef struct {
     uint8_t qs[3 * QK_K / 8];  // 96 bytes
 } block_iq3_xxs;
 static_assert(sizeof(block_iq3_xxs) == sizeof(__half) + 3 * (QK_K / 8), "wrong iq3_xxs block size/padding");
+
+// IQ2_S block: 2B d + 64B qs + 8B qh + 8B scales = 82B (2.5625 bpw)
+typedef struct {
+    __half d;
+    uint8_t qs[QK_K / 4];      // 64 bytes
+    uint8_t qh[QK_K / 32];     // 8 bytes
+    uint8_t scales[QK_K / 32]; // 8 bytes
+} block_iq2_s;
+static_assert(sizeof(block_iq2_s) == sizeof(__half) + QK_K / 4 + QK_K / 16, "wrong iq2_s block size/padding");
 
 // ============================================================
 // 常量与 utility
@@ -155,6 +165,54 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const int ls = aux32 >> 28;
     sumi = (ls * sumi + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
+    return d * sumi;
+}
+
+// vec_dot_iq2_s_q8_1 — 移植自 llama.cpp vecdotq.cuh
+// IQ2_S: 双累加器 (ls0/ls1) + 10-bit grid 索引 (qs+qh) + 直接位运算解符号
+static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+    const int& kbx, const int& iqs)
+{
+    const block_iq2_s* bq2 = (const block_iq2_s*)vbq + kbx;
+
+    const int       qs_packed = get_int_b2(bq2->qs, iqs / 2);
+    const uint8_t* qs        = (const uint8_t*)&qs_packed;
+
+    const int qh = bq2->qh[iqs / 2];
+
+    const int       signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+    const uint8_t* signs_packed_8  = (const uint8_t*)&signs_packed_32;
+
+    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
+    const int ls1 = bq2->scales[iqs / 2] >> 4;
+
+    int sumi0 = 0;
+    int sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int* grid_pos = (const int*)(c_iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+
+        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+
+        const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
+        const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+
+        const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+
+        if (l0 < 4) {
+            sumi0 = __dp4a(grid_l, u0, sumi0);
+            sumi0 = __dp4a(grid_h, u1, sumi0);
+        } else {
+            sumi1 = __dp4a(grid_l, u0, sumi1);
+            sumi1 = __dp4a(grid_h, u1, sumi1);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
 
@@ -612,6 +670,9 @@ __global__ void moe_cuda_mul_mat_vec_q_moe_v3_kernel(
                     vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
             } else if constexpr (sizeof(block_t) == sizeof(block_iq4_xs)) {
                 tmp[i] += vec_dot_iq4_xs_q8_1(
+                    vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+            } else if constexpr (sizeof(block_t) == sizeof(block_iq2_s)) {
+                tmp[i] += vec_dot_iq2_s_q8_1(
                     vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
             }
         }
@@ -1071,6 +1132,9 @@ __global__ void moe_cuda_mul_mat_vec_q_moe_kernel(
             } else if constexpr (sizeof(block_t) == sizeof(block_iq4_xs)) {
                 tmp[i] += vec_dot_iq4_xs_q8_1(
                     vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+            } else if constexpr (sizeof(block_t) == sizeof(block_iq2_s)) {
+                tmp[i] += vec_dot_iq2_s_q8_1(
+                    vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
             }
         }
     }
@@ -1153,6 +1217,9 @@ __global__ void moe_cuda_mul_mat_vec_q_moe_2w_kernel(
                         vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
                 } else if constexpr (sizeof(block_t) == sizeof(block_iq4_xs)) {
                     tmp[i] += vec_dot_iq4_xs_q8_1(
+                        vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+                } else if constexpr (sizeof(block_t) == sizeof(block_iq2_s)) {
+                    tmp[i] += vec_dot_iq2_s_q8_1(
                         vx + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
                 }
             }
@@ -1331,6 +1398,11 @@ __global__ void moe_cuda_fused_gate_up_silu_moe_kernel(
                     vgate + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
                 tmp_up[i]   += vec_dot_iq4_xs_q8_1(
                     vup   + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+            } else if constexpr (sizeof(block_t) == sizeof(block_iq2_s)) {
+                tmp_gate[i] += vec_dot_iq2_s_q8_1(
+                    vgate + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+                tmp_up[i]   += vec_dot_iq2_s_q8_1(
+                    vup   + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
             }
         }
     }
@@ -1426,6 +1498,18 @@ extern "C" int moe_cuda_mmvq_moe_iq4xs(
         n_embd, n_ff, n_blocks, n_experts);
 }
 
+// IQ2_S down host wrapper
+extern "C" int moe_cuda_mmvq_moe_iq2s(
+    const void* vx, const void* vy,
+    const int* expert_indices, const float* expert_weights,
+    float* y, float* scratch,
+    int n_embd, int n_ff, int n_blocks, int n_experts)
+{
+    return launch_moe_down_template<block_iq2_s, 82, QK_K, 16, 2>(
+        vx, vy, expert_indices, expert_weights, y, scratch,
+        n_embd, n_ff, n_blocks, n_experts);
+}
+
 template <typename block_t, int block_bytes, int qk, int qi, int vdr, int c_rows_per_block, int c_nwarps_per_expert>
 __launch_bounds__(256, 1)   // 4 expert/block × 2 warp/expert × 32 thread = 256 thread
 __global__ void moe_cuda_fused_gate_up_silu_moe_2w_kernel(
@@ -1494,6 +1578,11 @@ __global__ void moe_cuda_fused_gate_up_silu_moe_2w_kernel(
                     tmp_gate[i] += vec_dot_iq4_xs_q8_1(
                         vgate + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
                     tmp_up[i]   += vec_dot_iq4_xs_q8_1(
+                        vup   + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+                } else if constexpr (sizeof(block_t) == sizeof(block_iq2_s)) {
+                    tmp_gate[i] += vec_dot_iq2_s_q8_1(
+                        vgate + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
+                    tmp_up[i]   += vec_dot_iq2_s_q8_1(
                         vup   + (size_t)i * stride_row_x, &vy[kby], kbx, kqs);
                 }
             }
@@ -1710,6 +1799,17 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_iq4xs(
     int n_cols_x, int n_rows, int n_blocks, int n_experts)
 {
     return launch_moe_fused_gate_up_silu_template<block_iq4_xs, 136, QK_K, 32, 4>(
+        vgate, vup, vy, expert_indices, dst, n_cols_x, n_rows, n_blocks, n_experts);
+}
+
+// IQ2_S gate+up host wrapper
+extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_iq2s(
+    const void* vgate, const void* vup, const void* vy,
+    const int* expert_indices,
+    float* dst,
+    int n_cols_x, int n_rows, int n_blocks, int n_experts)
+{
+    return launch_moe_fused_gate_up_silu_template<block_iq2_s, 82, QK_K, 16, 2>(
         vgate, vup, vy, expert_indices, dst, n_cols_x, n_rows, n_blocks, n_experts);
 }
 

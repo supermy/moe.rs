@@ -3343,6 +3343,273 @@ fn test_cuda_kqv_v2_matches_v1() {
         "P3.5 KQV v2 vs v1 相对误差过大: max_rel={:.6}", max_rel);
 }
 
+/// P3.5 KQV v3 正确性测试: v3 vs v1 输出一致性
+///
+/// v3 设计 (对标 llama.cpp mul_mat_vec_q "1 warp per row"):
+///   - 1 warp/row + 4 rows/block (4 warp 各自独立处理 1 row)
+///   - x 协作加载到 smem, 4 warps 共享 (4x 节省 x gmem 读)
+///   - 1 warp shuffle reduce, 无 cross-warp sync
+///   - grid = (n_rows/4, n_head, batch) — block 数减少 4x
+///
+/// 验证 3 种 shape:
+///   1) 小规模 (与 v2 测试一致): n_rows=8, n_blocks=64
+///   2) kb shape (GLM-4.7-Flash): n_rows=512, n_blocks=8
+///   3) vb shape (GLM-4.7-Flash): n_rows=256, n_blocks=16
+///   4) 非 4 倍数 n_rows=10 — 验证 row mask 正确性
+#[test]
+fn test_cuda_kqv_v3_matches_v1() {
+    let _dev = CudaDevice::new(0).expect("CUDA device");
+
+    const Q8_0_BLOCK_BYTES: usize = 34;
+
+    // 测试矩阵: (n_rows, n_blocks, n_head, batch, label)
+    let cases: &[(usize, usize, usize, usize, &str)] = &[
+        (8, 64, 4, 2, "small"),       // 与 v2 测试一致
+        (512, 8, 20, 1, "kb-shape"),  // GLM-4.7-Flash kb
+        (256, 16, 20, 1, "vb-shape"), // GLM-4.7-Flash vb
+        (10, 16, 4, 2, "row-mask"),   // n_rows=10 非 4 倍数, 验证 row mask
+    ];
+
+    for &(n_rows, n_blocks, n_head, batch, label) in cases {
+        eprintln!("\n[P3.5 KQV v3 vs v1] case={} n_rows={} n_blocks={} n_head={} batch={}",
+            label, n_rows, n_blocks, n_head, batch);
+
+        // 构造 Q8_0 权重 [n_head, n_rows, n_blocks, 34B]
+        let w_total = n_head * n_rows * n_blocks * Q8_0_BLOCK_BYTES;
+        let mut w_bytes = vec![0u8; w_total];
+        for h in 0..n_head {
+            for r in 0..n_rows {
+                for b in 0..n_blocks {
+                    let off = ((h * n_rows + r) * n_blocks + b) * Q8_0_BLOCK_BYTES;
+                    // d = 1.0 (f16: 0x3C00)
+                    w_bytes[off] = 0x00; w_bytes[off + 1] = 0x3C;
+                    for i in 0..32 {
+                        w_bytes[off + 2 + i] = ((r * 7 + b * 3 + i + h * 11) % 256) as u8;
+                    }
+                }
+            }
+        }
+
+        // 构造 Q8_0 输入 [batch, n_head, n_blocks, 34B]
+        let x_total = batch * n_head * n_blocks * Q8_0_BLOCK_BYTES;
+        let mut x_bytes = vec![0u8; x_total];
+        for b in 0..batch {
+            for h in 0..n_head {
+                for blk in 0..n_blocks {
+                    let off = ((b * n_head + h) * n_blocks + blk) * Q8_0_BLOCK_BYTES;
+                    x_bytes[off] = 0x00; x_bytes[off + 1] = 0x3C;
+                    for i in 0..32 {
+                        x_bytes[off + 2 + i] = ((blk * 5 + i + b * 13 + h * 17) % 256) as u8;
+                    }
+                }
+            }
+        }
+
+        // GPU buffers
+        let w_buf = CudaBuffer::alloc(w_total).expect("alloc w");
+        w_buf.copy_from_host(&w_bytes).expect("upload w");
+        let x_buf = CudaBuffer::alloc(x_total).expect("alloc x");
+        x_buf.copy_from_host(&x_bytes).expect("upload x");
+
+        let y_total = batch * n_head * n_rows * 4;
+        let y_v1_buf = CudaBuffer::alloc(y_total).expect("alloc y_v1");
+        let y_v3_buf = CudaBuffer::alloc(y_total).expect("alloc y_v3");
+
+        // v1
+        moe_cuda::GpuQuantWeight::dot_q8_0_q8_0_multi_head_batch_v1_raw(
+            &w_buf, &x_buf, &y_v1_buf, n_rows, n_blocks, n_head, batch,
+        ).expect("v1 kernel call");
+
+        // v3
+        moe_cuda::GpuQuantWeight::dot_q8_0_q8_0_multi_head_batch_v3_raw(
+            &w_buf, &x_buf, &y_v3_buf, n_rows, n_blocks, n_head, batch,
+        ).expect("v3 kernel call");
+
+        GpuQuantWeight::device_sync().expect("sync");
+        let mut y_v1 = vec![0.0f32; batch * n_head * n_rows];
+        let mut y_v3 = vec![0.0f32; batch * n_head * n_rows];
+        GpuQuantWeight::download_result(&y_v1_buf, &mut y_v1).expect("download y_v1");
+        GpuQuantWeight::download_result(&y_v3_buf, &mut y_v3).expect("download y_v3");
+
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        let mut first_mismatch = None;
+        for i in 0..y_v1.len() {
+            if y_v1[i].is_nan() || y_v3[i].is_nan() {
+                panic!("NaN at i={}: v1={} v3={}", i, y_v1[i], y_v3[i]);
+            }
+            let diff = (y_v1[i] - y_v3[i]).abs();
+            let denom = y_v1[i].abs().max(y_v3[i].abs()).max(1.0);
+            let rel = diff / denom;
+            if diff > max_abs { max_abs = diff; }
+            if rel > max_rel {
+                max_rel = rel;
+                if first_mismatch.is_none() && rel > 1e-3 {
+                    first_mismatch = Some((i, y_v1[i], y_v3[i]));
+                }
+            }
+        }
+        eprintln!("[P3.5 KQV v3 vs v1 case={}] max_abs={:.6} max_rel={:.6}", label, max_abs, max_rel);
+        eprintln!("  sample: v1[0]={:.4} v3[0]={:.4}", y_v1[0], y_v3[0]);
+        if let Some((i, v1, v3)) = first_mismatch {
+            eprintln!("  first_mismatch at i={}: v1={:.6} v3={:.6}", i, v1, v3);
+        }
+        // v3 与 v1 都是 DP4A 累加, 顺序差异允许微小误差, 但应 < 1e-3
+        assert!(max_rel < 1e-3,
+            "P3.5 KQV v3 vs v1 相对误差过大 (case={}): max_rel={:.6}", label, max_rel);
+    }
+}
+
+/// P3.5 KQV v4 正确性测试: v4 vs v1 输出一致性 + v4 vs v3 bit-exact 一致性
+///
+/// v4 设计 (v3 优化版):
+///   - 模板化 n_blocks (编译期完全展开, 编译器交错内存加载提升 ILP)
+///   - 2 rows/warp (2 个独立累加链, 2x gmem loads in flight)
+///   - 仅 n_blocks=8 (v_b) / 16 (k_b) 走特化路径, 其他内部回退 v3
+///
+/// FP 一致性预期:
+///   - v4 vs v3: bit-exact 一致 (每 row 累加顺序完全相同: iter 0..n_iters-1)
+///   - v4 vs v1: 与 v3 vs v1 一致 (DP4A 顺序差异 < 1e-3)
+///
+/// 测试 shapes 与 v3 测试一致, 额外验证 n_blocks=8/16 走特化路径.
+#[test]
+fn test_cuda_kqv_v4_matches_v1_and_v3() {
+    let _dev = CudaDevice::new(0).expect("CUDA device");
+
+    const Q8_0_BLOCK_BYTES: usize = 34;
+
+    // 测试矩阵: (n_rows, n_blocks, n_head, batch, label)
+    //   - small: 与 v3 测试一致 (n_blocks=64 走 v3 回退路径, 验证 fallback)
+    //   - kb-shape: GLM-4.7-Flash kb (n_blocks=6 走 v4 特化路径, kv_lora=192)
+    //   - vb-shape: GLM-4.7-Flash vb (n_blocks=16 走 v4 特化路径, head_dim_mla=512)
+    //   - row-mask: n_rows=10 非 8 倍数 (验证 2 rows/warp + row mask)
+    let cases: &[(usize, usize, usize, usize, &str)] = &[
+        (8, 64, 4, 2, "small"),       // n_blocks=64 → v4 内部回退 v3
+        (512, 6, 20, 1, "kb-shape"),  // n_blocks=6 → v4 特化 (k_b, 非 4 倍数, 验证 mask)
+        (256, 16, 20, 1, "vb-shape"), // n_blocks=16 → v4 特化 (v_b)
+        (10, 16, 4, 2, "row-mask"),   // n_rows=10 非 8 倍数, 验证 2 rows/warp mask
+    ];
+
+    for &(n_rows, n_blocks, n_head, batch, label) in cases {
+        eprintln!("\n[P3.5 KQV v4 vs v1/v3] case={} n_rows={} n_blocks={} n_head={} batch={}",
+            label, n_rows, n_blocks, n_head, batch);
+
+        // 构造 Q8_0 权重 [n_head, n_rows, n_blocks, 34B]
+        let w_total = n_head * n_rows * n_blocks * Q8_0_BLOCK_BYTES;
+        let mut w_bytes = vec![0u8; w_total];
+        for h in 0..n_head {
+            for r in 0..n_rows {
+                for b in 0..n_blocks {
+                    let off = ((h * n_rows + r) * n_blocks + b) * Q8_0_BLOCK_BYTES;
+                    // d = 1.0 (f16: 0x3C00)
+                    w_bytes[off] = 0x00; w_bytes[off + 1] = 0x3C;
+                    for i in 0..32 {
+                        w_bytes[off + 2 + i] = ((r * 7 + b * 3 + i + h * 11) % 256) as u8;
+                    }
+                }
+            }
+        }
+
+        // 构造 Q8_0 输入 [batch, n_head, n_blocks, 34B]
+        let x_total = batch * n_head * n_blocks * Q8_0_BLOCK_BYTES;
+        let mut x_bytes = vec![0u8; x_total];
+        for b in 0..batch {
+            for h in 0..n_head {
+                for blk in 0..n_blocks {
+                    let off = ((b * n_head + h) * n_blocks + blk) * Q8_0_BLOCK_BYTES;
+                    x_bytes[off] = 0x00; x_bytes[off + 1] = 0x3C;
+                    for i in 0..32 {
+                        x_bytes[off + 2 + i] = ((blk * 5 + i + b * 13 + h * 17) % 256) as u8;
+                    }
+                }
+            }
+        }
+
+        // GPU buffers
+        let w_buf = CudaBuffer::alloc(w_total).expect("alloc w");
+        w_buf.copy_from_host(&w_bytes).expect("upload w");
+        let x_buf = CudaBuffer::alloc(x_total).expect("alloc x");
+        x_buf.copy_from_host(&x_bytes).expect("upload x");
+
+        let y_total = batch * n_head * n_rows * 4;
+        let y_v1_buf = CudaBuffer::alloc(y_total).expect("alloc y_v1");
+        let y_v3_buf = CudaBuffer::alloc(y_total).expect("alloc y_v3");
+        let y_v4_buf = CudaBuffer::alloc(y_total).expect("alloc y_v4");
+
+        // v1
+        moe_cuda::GpuQuantWeight::dot_q8_0_q8_0_multi_head_batch_v1_raw(
+            &w_buf, &x_buf, &y_v1_buf, n_rows, n_blocks, n_head, batch,
+        ).expect("v1 kernel call");
+
+        // v3
+        moe_cuda::GpuQuantWeight::dot_q8_0_q8_0_multi_head_batch_v3_raw(
+            &w_buf, &x_buf, &y_v3_buf, n_rows, n_blocks, n_head, batch,
+        ).expect("v3 kernel call");
+
+        // v4
+        moe_cuda::GpuQuantWeight::dot_q8_0_q8_0_multi_head_batch_v4_raw(
+            &w_buf, &x_buf, &y_v4_buf, n_rows, n_blocks, n_head, batch,
+        ).expect("v4 kernel call");
+
+        GpuQuantWeight::device_sync().expect("sync");
+        let mut y_v1 = vec![0.0f32; batch * n_head * n_rows];
+        let mut y_v3 = vec![0.0f32; batch * n_head * n_rows];
+        let mut y_v4 = vec![0.0f32; batch * n_head * n_rows];
+        GpuQuantWeight::download_result(&y_v1_buf, &mut y_v1).expect("download y_v1");
+        GpuQuantWeight::download_result(&y_v3_buf, &mut y_v3).expect("download y_v3");
+        GpuQuantWeight::download_result(&y_v4_buf, &mut y_v4).expect("download y_v4");
+
+        // ---- v4 vs v1: DP4A 顺序差异允许 < 1e-3 ----
+        let mut max_rel_v4_v1 = 0.0f32;
+        let mut max_abs_v4_v1 = 0.0f32;
+        for i in 0..y_v1.len() {
+            if y_v1[i].is_nan() || y_v4[i].is_nan() {
+                panic!("NaN at i={}: v1={} v4={}", i, y_v1[i], y_v4[i]);
+            }
+            let diff = (y_v1[i] - y_v4[i]).abs();
+            let denom = y_v1[i].abs().max(y_v4[i].abs()).max(1.0);
+            let rel = diff / denom;
+            if diff > max_abs_v4_v1 { max_abs_v4_v1 = diff; }
+            if rel > max_rel_v4_v1 { max_rel_v4_v1 = rel; }
+        }
+        eprintln!("[P3.5 KQV v4 vs v1 case={}] max_abs={:.6} max_rel={:.6}",
+            label, max_abs_v4_v1, max_rel_v4_v1);
+        assert!(max_rel_v4_v1 < 1e-3,
+            "P3.5 KQV v4 vs v1 相对误差过大 (case={}): max_rel={:.6}",
+            label, max_rel_v4_v1);
+
+        // ---- v4 vs v3: 预期 bit-exact 一致 (累加顺序相同) ----
+        // 注意: n_blocks=64 走 v4 内部 v3 回退路径, 应当完全一致
+        let mut max_rel_v4_v3 = 0.0f32;
+        let mut max_abs_v4_v3 = 0.0f32;
+        let mut first_mismatch = None;
+        for i in 0..y_v3.len() {
+            if y_v3[i].is_nan() || y_v4[i].is_nan() {
+                panic!("NaN at i={}: v3={} v4={}", i, y_v3[i], y_v4[i]);
+            }
+            let diff = (y_v3[i] - y_v4[i]).abs();
+            let denom = y_v3[i].abs().max(y_v4[i].abs()).max(1.0);
+            let rel = diff / denom;
+            if diff > max_abs_v4_v3 { max_abs_v4_v3 = diff; }
+            if rel > max_rel_v4_v3 {
+                max_rel_v4_v3 = rel;
+                if first_mismatch.is_none() && rel > 1e-6 {
+                    first_mismatch = Some((i, y_v3[i], y_v4[i]));
+                }
+            }
+        }
+        eprintln!("[P3.5 KQV v4 vs v3 case={}] max_abs={:.6} max_rel={:.6}",
+            label, max_abs_v4_v3, max_rel_v4_v3);
+        if let Some((i, v3, v4)) = first_mismatch {
+            eprintln!("  first_mismatch at i={}: v3={:.6} v4={:.6}", i, v3, v4);
+        }
+        // v4 vs v3 应当 bit-exact 一致 (累加顺序完全相同)
+        assert!(max_rel_v4_v3 < 1e-6,
+            "P3.5 KQV v4 vs v3 应当 bit-exact 一致 (case={}): max_rel={:.6}",
+            label, max_rel_v4_v3);
+    }
+}
+
 /// P3.7 v8: IQ3_XXS Fused gate+up+SiLU — TRUE 1:1 对标 llama.cpp
 ///   `mul_mat_vec_q<IQ3_XXS, ncols_dst=top_k, has_fusion=true>`
 ///
