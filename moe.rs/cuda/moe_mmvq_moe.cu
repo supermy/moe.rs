@@ -24,6 +24,11 @@
 #include <cstdint>
 #include "include/iq2s_grid.h"  // IQ2_S grid table (1024 uint64_t)
 
+// 从 moe_kernels.cu 获取当前 CUDA stream (graph 捕获时为捕获 stream, 否则为默认 stream)
+// 必须使用同一 stream 才能被 CUDA Graph 捕获; 否则 MoE 内核不会被 replay, 导致 ffn_out_buf
+// 保留捕获时旧值, 后续 token 的 hidden state 错误 (退化输出).
+extern "C" cudaStream_t moe_cuda_current_stream();
+
 // ============================================================
 // 类型定义 — 最小化 IQ3_XXS 需要的 block_q8_1 / block_iq3_xxs
 // ============================================================
@@ -484,8 +489,8 @@ extern "C" int moe_cuda_mmvq_moe_iq3xxs(
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
 
-    // 使用默认 stream (0), 与 Rust FFI 签名保持一致
-    cudaStream_t stream = 0;
+    // 使用当前 CUDA stream (graph 捕获时为捕获 stream), 与 Rust FFI 签名保持一致
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_iq3xxs_kernel<rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -712,7 +717,7 @@ extern "C" int moe_cuda_mmvq_moe_iq3s_v3(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_v3_kernel<block_iq3_s, IQ3_S_BLOCK_BYTES_VAL, QK_K, 16, 2, rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -755,7 +760,7 @@ extern "C" int moe_cuda_mmvq_moe_iq4xs_v3(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_v3_kernel<block_iq4_xs, IQ4_XS_BLOCK_BYTES_VAL, QK_K, 32, 4, rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -801,7 +806,7 @@ extern "C" int moe_cuda_mmvq_moe_iq3xxs_v3(
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
 
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_iq3xxs_v3_kernel<rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -851,7 +856,7 @@ extern "C" int moe_cuda_mmvq_moe_iq3xxs_v2(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, nwarps, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_iq3xxs_v2_kernel<rows_per_block, nwarps>
         <<<grid, block, 0, stream>>>(
@@ -1288,7 +1293,7 @@ extern "C" int moe_cuda_mmvq_moe_2w_iq4xs(
     int nblocks_experts = (n_experts + n_experts_per_block - 1) / n_experts_per_block;
     dim3 grid(nblocks_rows, nblocks_experts, 1);
     dim3 block(32, n_experts_per_block * nwarps_per_expert, 1);  // 32, 8
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_2w_kernel<block_iq4_xs, 136, QK_K, 32, 4, rows_per_block, nwarps_per_expert>
         <<<grid, block, 0, stream>>>(
@@ -1317,7 +1322,7 @@ extern "C" int moe_cuda_mmvq_moe_2w_iq3s(
     int nblocks_experts = (n_experts + n_experts_per_block - 1) / n_experts_per_block;
     dim3 grid(nblocks_rows, nblocks_experts, 1);
     dim3 block(32, n_experts_per_block * nwarps_per_expert, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_2w_kernel<block_iq3_s, 110, QK_K, 16, 2, rows_per_block, nwarps_per_expert>
         <<<grid, block, 0, stream>>>(
@@ -1442,7 +1447,7 @@ static inline int launch_moe_down_template(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_mul_mat_vec_q_moe_kernel<block_t, block_bytes, qk, qi, vdr, rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -1467,7 +1472,7 @@ extern "C" int moe_cuda_weighted_sum(
 {
     int sum_threads = 256;
     int sum_blocks = (n_embd + sum_threads - 1) / sum_threads;
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
     moe_cuda_weighted_sum_kernel
         <<<sum_blocks, sum_threads, 0, stream>>>(
             dst_per_expert, expert_weights, y, n_embd, n_experts);
@@ -1658,7 +1663,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_2w_iq3s(
     int nblocks_experts = (n_experts + n_experts_per_block - 1) / n_experts_per_block;
     dim3 grid(nblocks_rows, nblocks_experts, 1);
     dim3 block(32, n_experts_per_block * nwarps_per_expert, 1);  // 32, 8
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_2w_kernel<block_iq3_s, 110, QK_K, 16, 2, rows_per_block, nwarps_per_expert>
         <<<grid, block, 0, stream>>>(
@@ -1689,7 +1694,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_2w_iq4xs(
     int nblocks_experts = (n_experts + n_experts_per_block - 1) / n_experts_per_block;
     dim3 grid(nblocks_rows, nblocks_experts, 1);
     dim3 block(32, n_experts_per_block * nwarps_per_expert, 1);  // (32, 8) = 256 thread
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_2w_kernel<block_iq4_xs, 136, QK_K, 32, 4, rows_per_block, nwarps_per_expert>
         <<<grid, block, 0, stream>>>(
@@ -1725,7 +1730,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_2w_iq3xxs(
     int nblocks_experts = (n_experts + n_experts_per_block - 1) / n_experts_per_block;
     dim3 grid(nblocks_rows, nblocks_experts, 1);
     dim3 block(32, n_experts_per_block * nwarps_per_expert, 1);  // (32, 8) = 256 thread
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_2w_kernel<block_iq3_xxs, 98, QK_K, 16, 2, rows_per_block, nwarps_per_expert>
         <<<grid, block, 0, stream>>>(
@@ -1759,7 +1764,7 @@ static inline int launch_moe_fused_gate_up_silu_template(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_kernel<block_t, block_bytes, qk, qi, vdr, rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -1974,7 +1979,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v2_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v2_iq3xxs_kernel<rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -2171,7 +2176,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v3_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     // 调试: 在 launch 前同步, 获取真实错误
     cudaError_t e0 = cudaGetLastError();
@@ -2310,7 +2315,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v4_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, n_experts, 1);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v4_iq3xxs_kernel<rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -2439,7 +2444,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v6_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, 1, 1);   // 1 warp, expert 并行走 grid.y
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v6_iq3xxs_kernel<rows_per_block>
         <<<grid, block, 0, stream>>>(
@@ -2593,7 +2598,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v5_iq3xxs(
     dim3 grid(nblocks_rows, 1, 1);
     // 256 thread = 32 (x) × 4 (y=expert) × 2 (z=row)
     dim3 block(32, n_experts, rows_per_block);
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v5_iq3xxs_kernel<rows_per_block>
         <<<grid, block, smem_bytes, stream>>>(
@@ -2748,7 +2753,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v7_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, nwarps, 1);   // 4 warp 协作, expert 并行走 grid.y
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v7_iq3xxs_kernel<rows_per_block, nwarps>
         <<<grid, block, 0, stream>>>(
@@ -2932,7 +2937,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v8_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, 1, 1);
     dim3 block(32, ncols_dst, 1);  // block.y = ncols_dst = top_k
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v8_iq3xxs_kernel<rows_per_block, ncols_dst>
         <<<grid, block, 0, stream>>>(
@@ -3187,7 +3192,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v10_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, nwarps, 1);   // 4 warp 协作, expert 并行走 grid.y
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     int dev_id = 0;
     int cc_major = 0;
@@ -3256,7 +3261,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v12_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, nwarps, 1);   // 2 warp 协作, expert 并行走 grid.y
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v9_iq3xxs_kernel<nwarps>
         <<<grid, block, 0, stream>>>(
@@ -3285,7 +3290,7 @@ extern "C" int moe_cuda_mmvq_moe_fused_gate_up_silu_v9_iq3xxs(
     int nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     dim3 grid(nblocks_rows, n_experts, 1);
     dim3 block(32, nwarps, 1);   // 4 warp 协作, expert 并行走 grid.y
-    cudaStream_t stream = 0;
+    cudaStream_t stream = moe_cuda_current_stream();
 
     moe_cuda_fused_gate_up_silu_moe_v9_iq3xxs_kernel<nwarps>
         <<<grid, block, 0, stream>>>(
