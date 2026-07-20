@@ -52,16 +52,17 @@ struct Args {
     #[arg(long, default_value_t = 3407)]
     seed: u64,
 
-    /// 上下文长度。
+    /// 上下文长度（KV cache 容量上限）。生成到 EOS 或上下文满。
     #[arg(long, default_value_t = 16384)]
     ctx_size: usize,
 
-    /// GPU KV cache 容量（token 数）。减小可降低显存占用，使更多 MoE 专家常驻 GPU。
+    /// GPU KV cache 预分配容量（token 数）。实际取 max(cache_capacity, ctx_size)。
+    /// 减小不会降低显存（已被 ctx_size 覆盖），保留用于未来分片场景。
     #[arg(long, default_value_t = 128)]
     cache_capacity: usize,
 
-    /// 最大生成 token 数。
-    #[arg(short = 'n', long, default_value_t = 256)]
+    /// 最大生成 token 数。0 = 自动（生成到 EOS 或 ctx_size 满）。
+    #[arg(short = 'n', long, default_value_t = 0)]
     n_predict: usize,
 
     /// 贪婪解码快捷方式（等价于 --temp 0）。
@@ -143,7 +144,13 @@ fn main() -> Result<()> {
     eprintln!("[moe] Prompt tokens ({}): {:?}", prompt_tokens.len(), prompt_tokens);
     eprintln!("[moe] Prompt text: {}", tokenizer.decode(prompt_tokens, false));
 
-    let n_gen = args.n_predict;
+    // n_predict=0: 自动模式, 生成到 EOS 或 ctx_size 满
+    // n_predict>0: 生成指定数量的 token
+    let n_gen = if args.n_predict == 0 {
+        args.ctx_size.saturating_sub(prompt_tokens.len())
+    } else {
+        args.n_predict
+    };
     let total_len = prompt_tokens.len() + n_gen;
 
     // GPU 初始化：fit 机制自动分配 CPU/GPU 层
