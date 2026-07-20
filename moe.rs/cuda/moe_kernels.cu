@@ -7680,6 +7680,174 @@ __global__ void moe_cuda_dot_iq4xs_q8_1_mma_kernel(
 }
 
 // ============================================================
+// P4: IQ4_XS × Q8_1 MMA — 2 col_tiles/block (权重只读一次)
+//   每个 block 处理 64 rows × 16 cols (vs 原 64×8)
+//   权重反量化 (smem_A + ldmatrix) 只做 1 次, B-load+MMA 做 2 次
+//   grid.y 减半: 96 → 48, 权重读取总量减半
+//   预期: 206µs → 120-150µs
+// ============================================================
+__global__ void moe_cuda_dot_iq4xs_q8_1_mma_kernel_2ct(
+    const unsigned char* __restrict__ weight,
+    const unsigned char* __restrict__ x_mmq,
+    float* __restrict__ y,
+    int n_rows, int n_cols, int n_blocks, int n_mmq_blocks,
+    bool transpose_output)
+{
+    const int lane_id = threadIdx.x;
+    const int warp_id = threadIdx.y;
+
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    if (row_base >= n_rows) return;
+
+    __shared__ int smem_A[4 * 16 * 8];
+    int* my_smem = smem_A + warp_id * (16 * 8);
+
+    // 2 col_tiles per block
+    const int col_tile_start = blockIdx.y * 2;
+    const int n_col_tiles = (n_cols + 7) / 8;
+
+    // 2 组 sum (每组 4 个 float, 对应 16×8 MMA tile 的 4 个输出)
+    float sum0[moe_tile_16_8_int::ne] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum1[moe_tile_16_8_int::ne] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int k0 = 0; k0 < n_blocks * QK_K; k0 += 32) {
+        const int iq_block = k0 / QK_K;
+        const int ib32 = (k0 % QK_K) / 32;
+
+        // === 步骤 1: 权重反量化 → smem_A (只做 1 次) ===
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int idx = lane_id * 4 + l;
+            const int r   = idx / 8;
+            const int c   = idx % 8;
+            if (r < 16) {
+                const int w_row = row_base + r;
+                int v = 0;
+                if (w_row < n_rows) {
+                    const size_t block_offset = (size_t)w_row * n_blocks * IQ4_XS_BLOCK_BYTES
+                                              + (size_t)iq_block * IQ4_XS_BLOCK_BYTES;
+                    const unsigned char* block = weight + block_offset;
+                    const unsigned char* qs = block + 8 + ib32 * 16;
+                    uint8_t* p = (uint8_t*)&v;
+                    if (c < 4) {
+                        const int base = c * 4;
+                        p[0] = c_kvalues_iq4nl[qs[base + 0] & 0x0F];
+                        p[1] = c_kvalues_iq4nl[qs[base + 1] & 0x0F];
+                        p[2] = c_kvalues_iq4nl[qs[base + 2] & 0x0F];
+                        p[3] = c_kvalues_iq4nl[qs[base + 3] & 0x0F];
+                    } else {
+                        const int base = (c - 4) * 4;
+                        p[0] = c_kvalues_iq4nl[(qs[base + 0] >> 4) & 0x0F];
+                        p[1] = c_kvalues_iq4nl[(qs[base + 1] >> 4) & 0x0F];
+                        p[2] = c_kvalues_iq4nl[(qs[base + 2] >> 4) & 0x0F];
+                        p[3] = c_kvalues_iq4nl[(qs[base + 3] >> 4) & 0x0F];
+                    }
+                }
+                my_smem[r * 8 + c] = v;
+            }
+        }
+        __syncwarp();
+
+        // === 步骤 2: ldmatrix A (只做 1 次) ===
+        moe_tile_16_8_int A;
+        {
+            const int* smem_ptr = my_smem + (lane_id % 16) * 8 + (lane_id / 16) * 4;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
+                : "=r"(A.x[0]), "=r"(A.x[1]), "=r"(A.x[2]), "=r"(A.x[3])
+                : "l"(smem_ptr));
+        }
+
+        // === 步骤 3: 对 2 个 col_tile 分别做 B-load + MMA + scale ===
+        #pragma unroll
+        for (int ct = 0; ct < 2; ++ct) {
+            const int col_tile = col_tile_start + ct;
+            if (col_tile >= n_col_tiles) continue;
+            const int col_base = col_tile * 8;
+
+            // Load B tile
+            moe_tile_8_8_int B;
+            #pragma unroll
+            for (int l = 0; l < B.ne; ++l) {
+                const int local_col = B.get_i(l);
+                const int col       = col_base + local_col;
+                const int k_group   = B.get_j(l);
+                if (col < n_cols) {
+                    const int mmq_block = k0 / 128;
+                    const int offset_in_mmq = (k0 % 128) / 4;
+                    const size_t byte_offset = (size_t)col * n_mmq_blocks * MMQ_Q8_1_BLOCK_BYTES_MMQ
+                                             + (size_t)mmq_block * MMQ_Q8_1_BLOCK_BYTES_MMQ
+                                             + 16 + (offset_in_mmq + k_group) * sizeof(int);
+                    memcpy(&B.x[l], x_mmq + byte_offset, sizeof(int));
+                } else {
+                    B.x[l] = 0;
+                }
+            }
+
+            // MMA
+            moe_tile_16_8_int C;
+            #pragma unroll
+            for (int l = 0; l < C.ne; ++l) C.x[l] = 0;
+            moe_mma_m16n8k32(C, A, B);
+
+            // Scale and accumulate
+            float* sum = (ct == 0) ? sum0 : sum1;
+            #pragma unroll
+            for (int l = 0; l < C.ne; ++l) {
+                const int r = C.get_i(l);
+                const int local_c = C.get_j(l);
+                const int col = col_base + local_c;
+                if (col >= n_cols) continue;
+
+                const int w_row = row_base + r;
+                const size_t block_offset = (size_t)w_row * n_blocks * IQ4_XS_BLOCK_BYTES
+                                          + (size_t)iq_block * IQ4_XS_BLOCK_BYTES;
+                const unsigned char* block = weight + block_offset;
+                const float dW = __half2float(*(__half*)block);
+                const uint16_t scales_h = *(const uint16_t*)(block + 2);
+                const unsigned char* scales_l = block + 4;
+                int ls = ((scales_l[ib32 / 2] >> (4 * (ib32 & 1))) & 0x0F)
+                       | (((scales_h >> (2 * ib32)) & 3) << 4);
+                const float dl = dW * ((float)ls - 32.0f);
+
+                const int mmq_block = k0 / 128;
+                const int inner = (k0 % 128) / 32;
+                const size_t x_scale_offset = (size_t)col * n_mmq_blocks * MMQ_Q8_1_BLOCK_BYTES_MMQ
+                                            + (size_t)mmq_block * MMQ_Q8_1_BLOCK_BYTES_MMQ
+                                            + inner * sizeof(half2);
+                const half2 ds = *(half2*)(x_mmq + x_scale_offset);
+                const float dX = __half2float(__low2half(ds));
+
+                sum[l] += (float)C.x[l] * dl * dX;
+            }
+        }
+    }
+
+    // Write output for both col_tiles
+    #pragma unroll
+    for (int ct = 0; ct < 2; ++ct) {
+        const int col_tile = col_tile_start + ct;
+        if (col_tile >= n_col_tiles) continue;
+        const int col_base = col_tile * 8;
+        float* sum = (ct == 0) ? sum0 : sum1;
+
+        #pragma unroll
+        for (int l = 0; l < moe_tile_16_8_int::ne; ++l) {
+            const int r = moe_tile_16_8_int::get_i(l);
+            const int local_c = moe_tile_16_8_int::get_j(l);
+            const int col = col_base + local_c;
+            const int w_row = row_base + r;
+            if (w_row < n_rows && col < n_cols) {
+                if (transpose_output) {
+                    y[col * n_rows + w_row] = sum[l];
+                } else {
+                    y[w_row * n_cols + col] = sum[l];
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
 // IQ4_XS × Q8_1 Tensor Core MMA 内核 — 原 1 warp/block 版
 //   保留作为 n_rows % 64 != 0 时的 fallback
 // ============================================================
@@ -7848,14 +8016,26 @@ int moe_cuda_dot_iq4xs_q8_1_mma(
     if (n_rows <= 0 || n_blocks <= 0 || n_cols <= 0) return 0;
 
     if (n_rows % 64 == 0) {
-        // 快速路径: 4 warps/block, 64 rows/block, col_tile 由 grid.y 表达
-        const int row_blocks = n_rows / 64;
+        // P4: 2 col_tiles/block — 权重只读一次, grid.y 减半
+        //   仅当 n_cols % 16 == 0 时启用 (attention q_b: n_cols=768 满足)
         const int n_col_tiles = (n_cols + 7) / 8;
-        dim3 grid(row_blocks, n_col_tiles, 1);
-        dim3 block(32, 4, 1);   // 128 threads = 4 warps
-        moe_cuda_dot_iq4xs_q8_1_mma_kernel<<<grid, block, 0, g_moe_cuda_stream>>>(
-            (const unsigned char*)weight, x_mmq, y, n_rows, n_cols, n_blocks, n_mmq_blocks,
-            transpose_output);
+        if (n_cols % 16 == 0 && n_col_tiles >= 2) {
+            const int row_blocks = n_rows / 64;
+            const int col_tile_blocks = (n_col_tiles + 1) / 2;
+            dim3 grid(row_blocks, col_tile_blocks, 1);
+            dim3 block(32, 4, 1);
+            moe_cuda_dot_iq4xs_q8_1_mma_kernel_2ct<<<grid, block, 0, g_moe_cuda_stream>>>(
+                (const unsigned char*)weight, x_mmq, y, n_rows, n_cols, n_blocks, n_mmq_blocks,
+                transpose_output);
+        } else {
+            // 原始路径: 1 col_tile/block
+            const int row_blocks = n_rows / 64;
+            dim3 grid(row_blocks, n_col_tiles, 1);
+            dim3 block(32, 4, 1);
+            moe_cuda_dot_iq4xs_q8_1_mma_kernel<<<grid, block, 0, g_moe_cuda_stream>>>(
+                (const unsigned char*)weight, x_mmq, y, n_rows, n_cols, n_blocks, n_mmq_blocks,
+                transpose_output);
+        }
     } else {
         // P3.1: 4w path 配合 row mask, 处理 n_rows % 64 != 0 但 n_rows % 16 == 0 场景.
         // n_row_blocks 向上取整, 越界 row 在 kernel 内被 mask (不写 y, weight load 用 zero smem).
