@@ -4397,14 +4397,18 @@ int moe_cuda_flash_attn_mla_nosync_offset(
 {
     if (n_head <= 0 || cache_len <= 0) return 0;
 
-    // 诊断开关: MOE_FA_WPH=0 回退到原始 256-thread tree-reduce kernel (默认 ON)
-    // 注意: WPH 因 accumulation order 差异 (stride=32 vs 原始 stride=256) 导致 FP 不一致,
-    // 且 flash_attn_mla 仅占 1% GPU 时间, 优化收益可忽略。保留代码供未来参考, 默认关闭。
+    // WPH (Warp-Per-Head) 优化版: 每 warp 处理 1 head, Q 加载到寄存器, warp shuffle reduce
+    // 替代原始 256-thread smem tree-reduce (每 token 9 次 __syncthreads)。
+    //
+    // nsys --cuda-graph-trace=node 实测 (graph 展开): flash_attn_mla 占 decode GPU 时间 26.4%,
+    // 是 #1 瓶颈。WPH 消除所有 __syncthreads, E2E 102.9 → 123.8 t/s (+20.3%), 超过 llama-cli 111 t/s。
+    // greedy 64 tokens 输出与朴素版完全一致, FP 差异不影响采样。
+    // MOE_FA_WPH=0 可回退到原始 256-thread kernel 用于对比。
     static int use_wph = -1;
     if (use_wph == -1) {
         const char* env = getenv("MOE_FA_WPH");
-        // 默认禁用; 仅当显式设置为 "1" 时启用
-        use_wph = (env != nullptr && atoi(env) == 1) ? 1 : 0;
+        // 默认启用; 仅当显式设置为 "0" 时回退
+        use_wph = (env != nullptr && atoi(env) == 0) ? 0 : 1;
     }
 
     // WPH 路径: 仅支持 GLM-4.7 (q_dim=576, kv_lora=512)
@@ -11658,14 +11662,20 @@ __global__ void moe_cuda_fused_gate_up_silu_iq4nl_4w_kernel(
     float up_partial = 0.0f;
 
     // b = lane 0..31 充当 block 步进 (1 lane = 1 block within warp)
+    // IQ4_NL: 每 block 32 元素, 划分为 4 个 group (g=0..3), 每 group 8 元素
+    // dot_iq4nl_block_q8_1(block, q8, g) 仅计算 group g 的 8 元素点积,
+    // 必须 g=0..3 全部累加才能得到完整 32 元素点积 (此前仅 g=0 → 输出约 1/4)
     int b = lane;
     for (int blk = blk_start + b; blk < blk_end; blk += 32) {
         const unsigned char* gate_block = gate_base + blk * IQ4_NL_BLOCK_BYTES;
         const unsigned char* up_block   = up_base   + blk * IQ4_NL_BLOCK_BYTES;
         // IQ4_NL: 每 block 1 个 Q8_1 subblock
         const unsigned char* q8_sub = smem_xq8 + (size_t)blk * QK8_1_BLOCK_BYTES;
-        gate_partial += dot_iq4nl_block_q8_1(gate_block, q8_sub, 0);
-        up_partial   += dot_iq4nl_block_q8_1(up_block,   q8_sub, 0);
+        #pragma unroll
+        for (int g = 0; g < 4; g++) {
+            gate_partial += dot_iq4nl_block_q8_1(gate_block, q8_sub, g);
+            up_partial   += dot_iq4nl_block_q8_1(up_block,   q8_sub, g);
+        }
     }
 
     // Warp reduce (32 线程 → lane 0)
@@ -11745,7 +11755,11 @@ __global__ void moe_cuda_dot_iq4nl_4w_kernel(
     for (int blk = blk_start + b; blk < blk_end; blk += 32) {
         const unsigned char* block = weight_base + blk * IQ4_NL_BLOCK_BYTES;
         const unsigned char* q8_sub = smem_actq8 + (size_t)blk * QK8_1_BLOCK_BYTES;
-        partial += dot_iq4nl_block_q8_1(block, q8_sub, 0);
+        // IQ4_NL: 每 block 32 元素, 4 groups (g=0..3), 必须全部累加
+        #pragma unroll
+        for (int g = 0; g < 4; g++) {
+            partial += dot_iq4nl_block_q8_1(block, q8_sub, g);
+        }
     }
 
     // Warp reduce
@@ -13280,14 +13294,6 @@ int moe_cuda_expert_ffn_mixed_q8_1(
         return -1;
     }
 
-    static bool first_call = false;
-    if (!first_call) {
-        first_call = true;
-        fprintf(stderr, "[FFN-MIXED-DEBUG] expert_ffn_mixed_q8_1 called: gate_iq=%d down=%d n_ff_exp=%d n_embd=%d n_blocks_x=%d n_blocks_down=%d\n",
-            gate_iq_dtype, down_dtype, n_ff_exp, n_embd, n_blocks_x, n_blocks_down);
-        fflush(stderr);
-    }
-
     // Step 0: Quantize x → Q8_1 (shared)
     //   IQ4_NL: 每 block 1 subblock; 其他 IQ: 每 block 8 subblock
     int n_q8_blocks_x = (gate_iq_dtype == 3) ? n_blocks_x : n_blocks_x * 8;
@@ -13950,6 +13956,280 @@ extern "C" int moe_cuda_sample_token(
     int smem = threads * sizeof(float) + threads * sizeof(int)
              + k * sizeof(int) + k * sizeof(float);
     moe_cuda_sample_token_kernel<<<1, threads, smem, g_moe_cuda_stream>>>(
+        logits, rng_state, token_out, vocab_size, temp, top_k, top_p, min_p);
+    return cudaGetLastError();
+}
+
+// ============================================================
+// v3 采样内核 (函数名保留 v2 以兼容 FFI/API):
+//   top-4 per iteration × ceil(k/4) iterations, bit-exact 与 v1 等价
+//
+// v1 内部 40 次完整 vocab 扫描 (202768 元素),实测 888μs/token。
+// v3 改为:
+//   - 每轮迭代: 每线程维护 local top-4 (sorted desc, 寄存器中)
+//   - 层次归约: 合并 1024 个 top-4 列表 → 1 个全局 top-4 (10 levels)
+//   - 保存: thread 0 保存 top-4 到 topk[iter*4..], 设置 logits[idx] = -INFINITY 排除
+//   - ceil(k/4) 轮后: topk_val[0..k-1] 全局降序 (每轮 top-4 已排序,跨轮 strict >)
+//   - 后续: top-p → min-p → temp → dist (与 v1 完全一致)
+//
+// bit-exact 等价性:
+//   - v1: 每轮找 global max (排除已选), v3: 每轮找 global top-4 (排除已选)
+//   - v3 的 topk[0..3] = v1 的 topk[0..3] (global top-4, sorted desc)
+//   - v3 的 topk[4..7] = v1 的 topk[4..7] (global 5th-8th, sorted desc)
+//   - tie-breaking: v1 local scan 用 `>` (strict, 首次出现优先)
+//     v3 local scan 也用 `>` (strict), merge 用 `>=` (lower tid 优先)
+//     两者等价: 都是首次出现 (lower index / lower tid) 优先
+//
+// 性能 (k=40):
+//   - v1: 40 轮 × (N/threads scan + 10-level reduce + 1 sync) = 40 × 22μs = 888μs
+//   - v3: 10 轮 × (N/threads scan + 10-level reduce + 1 sync) = 10 × 22μs ≈ 220μs (4× 加速)
+//
+// 共享内存布局 (threads=1024):
+//   val_buf[threads*4] + idx_buf[threads*4] + topk_idx[k] + topk_val[k]
+//   = 16KB + 16KB + 1KB + 1KB = 34KB (fits in 48KB default smem)
+// ============================================================
+
+__global__ void moe_cuda_sample_token_kernel_v2(
+    float* __restrict__ logits,
+    uint32_t* __restrict__ rng_state,
+    uint32_t* __restrict__ token_out,
+    int vocab_size,
+    float temp, int top_k, float top_p, float min_p)
+{
+    int tid = threadIdx.x;
+    int N = vocab_size;
+
+    // 贪婪路径: temp <= 0, 直接 argmax (与 v1 一致)
+    if (temp <= 0.0f) {
+        extern __shared__ char smem_g[];
+        float* val_buf = (float*)smem_g;
+        int* idx_buf = (int*)(val_buf + blockDim.x);
+
+        float local_max = -INFINITY;
+        int local_idx = 0;
+        for (int i = tid; i < N; i += blockDim.x) {
+            if (logits[i] > local_max) {
+                local_max = logits[i];
+                local_idx = i;
+            }
+        }
+        val_buf[tid] = local_max;
+        idx_buf[tid] = local_idx;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (val_buf[tid + s] > val_buf[tid]) {
+                    val_buf[tid] = val_buf[tid + s];
+                    idx_buf[tid] = idx_buf[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            *token_out = (uint32_t)idx_buf[0];
+        }
+        return;
+    }
+
+    // ---- 采样路径: temp > 0 ----
+    int k = top_k;
+    if (k <= 0 || k > N) k = N;
+    if (k > MOE_MAX_TOP_K) k = MOE_MAX_TOP_K;
+
+    // 共享内存布局 (v3: 需要 4*threads 的 val/idx buffer 用于层次归约)
+    extern __shared__ char smem_s[];
+    float* val_buf  = (float*)smem_s;                           // [blockDim.x * 4]
+    int*   idx_buf  = (int*)(val_buf + blockDim.x * 4);         // [blockDim.x * 4]
+    int*   topk_idx = (int*)(idx_buf + blockDim.x * 4);         // [k]
+    float* topk_val = (float*)(topk_idx + k);                   // [k]
+
+    // ---- Step 1: top-4 per iteration, ceil(k/4) 轮 ----
+    int n_iters = (k + 3) / 4;  // k=40 → 10 iters
+
+    for (int iter = 0; iter < n_iters; iter++) {
+        // 每线程维护 sorted-desc top-4 (寄存器, lv0>=lv1>=lv2>=lv3)
+        // 用 `>` strict 保证与 v1 tie-breaking 一致 (首次出现优先)
+        float lv0 = -INFINITY, lv1 = -INFINITY, lv2 = -INFINITY, lv3 = -INFINITY;
+        int   li0 = 0,          li1 = 0,          li2 = 0,          li3 = 0;
+
+        // 扫描 vocab, 维护 per-thread top-4
+        for (int i = tid; i < N; i += blockDim.x) {
+            float v = logits[i];
+            if (v > lv3) {  // v 有资格进入 top-4
+                if (v > lv0) {
+                    lv3 = lv2; li3 = li2;
+                    lv2 = lv1; li2 = li1;
+                    lv1 = lv0; li1 = li0;
+                    lv0 = v;   li0 = i;
+                } else if (v > lv1) {
+                    lv3 = lv2; li3 = li2;
+                    lv2 = lv1; li2 = li1;
+                    lv1 = v;   li1 = i;
+                } else if (v > lv2) {
+                    lv3 = lv2; li3 = li2;
+                    lv2 = v;   li2 = i;
+                } else {
+                    lv3 = v;   li3 = i;
+                }
+            }
+        }
+
+        // 存到 smem (每线程 4 个 slot)
+        val_buf[tid * 4 + 0] = lv0; idx_buf[tid * 4 + 0] = li0;
+        val_buf[tid * 4 + 1] = lv1; idx_buf[tid * 4 + 1] = li1;
+        val_buf[tid * 4 + 2] = lv2; idx_buf[tid * 4 + 2] = li2;
+        val_buf[tid * 4 + 3] = lv3; idx_buf[tid * 4 + 3] = li3;
+        __syncthreads();
+
+        // 层次归约: 成对合并 top-4 列表 (10 levels for 1024 threads)
+        // merge 用 `>=` 让 lower tid 优先, 与 v1 reduction `>` 等价
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                // 读取本线程 (a) 和伙伴线程 (b) 的 top-4
+                float av[4] = {val_buf[tid * 4 + 0], val_buf[tid * 4 + 1],
+                              val_buf[tid * 4 + 2], val_buf[tid * 4 + 3]};
+                float bv[4] = {val_buf[(tid + s) * 4 + 0], val_buf[(tid + s) * 4 + 1],
+                                val_buf[(tid + s) * 4 + 2], val_buf[(tid + s) * 4 + 3]};
+                int   ai[4] = {idx_buf[tid * 4 + 0], idx_buf[tid * 4 + 1],
+                               idx_buf[tid * 4 + 2], idx_buf[tid * 4 + 3]};
+                int   bi[4] = {idx_buf[(tid + s) * 4 + 0], idx_buf[(tid + s) * 4 + 1],
+                               idx_buf[(tid + s) * 4 + 2], idx_buf[(tid + s) * 4 + 3]};
+
+                // Merge two sorted-desc lists → top-4
+                float mv[4]; int mi[4];
+                int ia = 0, ib = 0;
+                for (int j = 0; j < 4; j++) {
+                    if (ia < 4 && (ib >= 4 || av[ia] >= bv[ib])) {
+                        mv[j] = av[ia]; mi[j] = ai[ia]; ia++;
+                    } else {
+                        mv[j] = bv[ib]; mi[j] = bi[ib]; ib++;
+                    }
+                }
+
+                val_buf[tid * 4 + 0] = mv[0]; idx_buf[tid * 4 + 0] = mi[0];
+                val_buf[tid * 4 + 1] = mv[1]; idx_buf[tid * 4 + 1] = mi[1];
+                val_buf[tid * 4 + 2] = mv[2]; idx_buf[tid * 4 + 2] = mi[2];
+                val_buf[tid * 4 + 3] = mv[3]; idx_buf[tid * 4 + 3] = mi[3];
+            }
+            __syncthreads();
+        }
+
+        // Thread 0 保存全局 top-4, 原地排除 (设置 -INFINITY)
+        if (tid == 0) {
+            int base = iter * 4;
+            for (int j = 0; j < 4 && base + j < k; j++) {
+                topk_idx[base + j] = idx_buf[j];
+                topk_val[base + j] = val_buf[j];
+                logits[idx_buf[j]] = -INFINITY;  // 排除已选元素
+            }
+        }
+        __syncthreads();
+    }
+
+    int n_topk = k;
+
+    // ---- 以下由 thread 0 串行处理 (与 v1 完全一致) ----
+    if (tid == 0) {
+        int n_cand = n_topk;
+
+        // ---- Step 2: Top-p (float cum_sum, 与 llama.cpp 一致) ----
+        if (top_p < 1.0f && n_cand > 1) {
+            float max_logit = topk_val[0];
+            float probs[MOE_MAX_TOP_K];
+            float cum_sum = 0.0f;
+            for (int i = 0; i < n_cand; i++) {
+                probs[i] = expf(topk_val[i] - max_logit);
+                cum_sum += probs[i];  // float 累加 (与 llama.cpp softmax_impl 一致)
+            }
+            for (int i = 0; i < n_cand; i++) {
+                probs[i] /= cum_sum;
+            }
+            // f32 累积和, 找 >= top_p 的截断点
+            float cum = 0.0f;
+            int last_idx = n_cand;
+            for (int i = 0; i < n_cand; i++) {
+                cum += probs[i];
+                if (cum >= top_p) {
+                    last_idx = i + 1;
+                    break;
+                }
+            }
+            n_cand = last_idx;
+        }
+
+        // ---- Step 3: Min-p (threshold = max_logit + logf(min_p)) ----
+        if (min_p > 0.0f && n_cand > 1) {
+            float max_logit = topk_val[0];
+            float threshold = max_logit + logf(min_p);
+            int write_idx = 0;
+            for (int i = 0; i < n_cand; i++) {
+                if (topk_val[i] >= threshold) {
+                    topk_idx[write_idx] = topk_idx[i];
+                    topk_val[write_idx] = topk_val[i];
+                    write_idx++;
+                }
+            }
+            n_cand = write_idx;
+        }
+
+        // ---- Step 4: Temp scaling (logit /= temp) ----
+        if (temp != 1.0f) {
+            for (int i = 0; i < n_cand; i++) {
+                topk_val[i] /= temp;
+            }
+        }
+
+        // ---- Step 5: Dist (float probs, double sum, 与 llama.cpp dist_apply 一致) ----
+        if (n_cand == 0) {
+            *token_out = 0;
+            return;
+        }
+        if (n_cand == 1) {
+            // greedy fallback: 不消耗 RNG (与 llama.cpp 一致)
+            *token_out = (uint32_t)topk_idx[0];
+            return;
+        }
+
+        // 重算 softmax (基于 temp-scaled logits)
+        float max_logit = topk_val[0];
+        float probs[MOE_MAX_TOP_K];
+        double sum_cum = 0.0;  // double (与 llama.cpp 一致)
+        for (int i = 0; i < n_cand; i++) {
+            probs[i] = expf(topk_val[i] - max_logit);
+            sum_cum += (double)probs[i];
+        }
+
+        // RNG: 生成 [0,1) double (消耗 2 个 u32)
+        double rnd = mt19937_uniform_real(rng_state, rng_state + 624);
+        double sum_tgt = sum_cum * rnd;
+
+        // 逆 CDF 游走 (double sum_run, 与 llama.cpp 一致)
+        double sum_run = 0.0;
+        uint32_t selected = (uint32_t)topk_idx[n_cand - 1]; // fallback
+        for (int i = 0; i < n_cand; i++) {
+            sum_run += (double)probs[i];
+            if (sum_run >= sum_tgt) {
+                selected = (uint32_t)topk_idx[i];
+                break;
+            }
+        }
+
+        *token_out = selected;
+    }
+}
+
+/// v3 wrapper (函数名保留 v2 以兼容 FFI/Rust API)
+extern "C" int moe_cuda_sample_token_v2(
+    float* logits, uint32_t* rng_state, uint32_t* token_out,
+    int vocab_size, float temp, int top_k, float top_p, float min_p)
+{
+    int threads = 1024;
+    int k = top_k > 0 && top_k <= MOE_MAX_TOP_K ? top_k : MOE_MAX_TOP_K;
+    // 共享内存布局 (v3):
+    //   val_buf[threads*4] + idx_buf[threads*4] + topk_idx[k] + topk_val[k]
+    int smem = threads * 4 * sizeof(float) + threads * 4 * sizeof(int)
+             + k * sizeof(int) + k * sizeof(float);
+    moe_cuda_sample_token_kernel_v2<<<1, threads, smem, g_moe_cuda_stream>>>(
         logits, rng_state, token_out, vocab_size, temp, top_k, top_p, min_p);
     return cudaGetLastError();
 }

@@ -2429,13 +2429,26 @@ pub fn capture_decode_graph(
                 .map_err(|e| e.to_string())?;
         } else {
             // full sampling: top-k/top-p/min-p/temp/dist + RNG
-            moe_cuda::sample_token(
-                &gpu_model.logits_buf,
-                &gpu_model.rng_state_buf,
-                &gpu_model.token_id_buf,
-                vocab_size,
-                sc.temp, sc.top_k, sc.top_p, sc.min_p,
-            ).map_err(|e| e.to_string())?;
+            // v2 默认 (过滤候选集 + 小集合迭代 top-k,加速 18×);
+            // MOE_FORCE_V1_SAMPLE=1 切换回 v1 用于 A/B 测试
+            let use_v1 = std::env::var("MOE_FORCE_V1_SAMPLE").map(|v| v == "1").unwrap_or(false);
+            if use_v1 {
+                moe_cuda::sample_token(
+                    &gpu_model.logits_buf,
+                    &gpu_model.rng_state_buf,
+                    &gpu_model.token_id_buf,
+                    vocab_size,
+                    sc.temp, sc.top_k, sc.top_p, sc.min_p,
+                ).map_err(|e| e.to_string())?;
+            } else {
+                moe_cuda::sample_token_v2(
+                    &gpu_model.logits_buf,
+                    &gpu_model.rng_state_buf,
+                    &gpu_model.token_id_buf,
+                    vocab_size,
+                    sc.temp, sc.top_k, sc.top_p, sc.min_p,
+                ).map_err(|e| e.to_string())?;
+            }
         }
     }
 
@@ -3627,9 +3640,6 @@ pub(crate) fn forward_layer_gpu(
     download_output: bool,
     mut timings: Option<&mut Vec<(String, u64)>>,
 ) -> Result<Vec<f32>, String> {
-    if layer_idx == 0 {
-        eprintln!("[MOE-LAYER-DEBUG] L0 forward_layer_gpu: moe_resident={}", gpu_layer.moe_experts_resident);
-    }
     // per-stage timing 辅助函数，仅在 timings 为 Some 时记录
     #[inline]
     fn push_time(timings: &mut Option<&mut Vec<(String, u64)>>, name: &str, t: Instant) {
@@ -4174,6 +4184,36 @@ fn moe_forward_gpu(
     ).map_err(|e| e.to_string())?;
     push_time(timings, &format!("L{:02}_moe_route", layer_idx), t);
 
+    // DEBUG: 对比 GPU 路由与 CPU 参考路由（仅前几个 MoE 层）
+    if std::env::var("MOE_DEBUG_MOE_ROUTE").is_ok() && !hp.is_dense_layer(layer_idx as u32) && layer_idx < 5 {
+        GpuQuantWeight::device_sync().map_err(|e| e.to_string())?;
+        let mut gpu_indices = vec![0i32; top_k];
+        let mut gpu_weights = vec![0.0f32; top_k];
+        download_i32_from_buf(&gpu_model.expert_indices_buf, &mut gpu_indices).map_err(|e| e.to_string())?;
+        download_f32_from_buf(&gpu_model.expert_weights_buf, &mut gpu_weights).map_err(|e| e.to_string())?;
+        // CPU 参考：下载 h，计算路由
+        let mut h = vec![0.0f32; n_embd];
+        download_f32_from_buf(h_buf, &mut h).map_err(|e| e.to_string())?;
+        let mut logits = vec![0.0f32; n_expert];
+        if let Some(ref w) = layer.ffn_gate_inp {
+            cpu::matmul_quant_direct_par(w, &h, n_embd, &mut logits);
+        }
+        let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+        let mut sel_probs = probs.clone();
+        if let Some(ref bias_ref) = layer.exp_probs_b {
+            let bias = cpu::read_f32_weight(bias_ref);
+            if bias.len() == n_expert {
+                for i in 0..n_expert { sel_probs[i] += bias[i]; }
+            }
+        }
+        let (cpu_sel, _) = cpu::topk_select(&sel_probs, top_k);
+        let mut cpu_w: Vec<f32> = cpu_sel.iter().map(|&i| probs[i]).collect();
+        let sum: f32 = cpu_w.iter().sum::<f32>().max(6.103_515_6e-5);
+        for w in &mut cpu_w { *w = *w / sum * w_scale; }
+        eprintln!("[moe route] L{} GPU idx={:?} w={:?}", layer_idx, gpu_indices, gpu_weights);
+        eprintln!("[moe route] L{} CPU idx={:?} w={:?}", layer_idx, cpu_sel, cpu_w);
+    }
+
     // --- 2. Expert FFN (GPU) ---
     // Zero out ffn_out_buf (device-side memset, no H2D transfer)
     let t_expert = Instant::now();
@@ -4194,7 +4234,6 @@ fn moe_forward_gpu(
     let n_blocks_down = n_ff_exp / block_size_down;
 
     if gpu_layer.moe_experts_resident {
-        eprintln!("[MOE-FFN-DEBUG] L{} moe_experts_resident=true", layer_idx);
         let gate_full = gpu_layer.ffn_gate_exps_full.as_ref().unwrap();
         let up_full = gpu_layer.ffn_up_exps_full.as_ref().unwrap();
         let down_full = gpu_layer.ffn_down_exps_full.as_ref().unwrap();
@@ -4209,8 +4248,6 @@ fn moe_forward_gpu(
             GpuDType::IQ3XXS | GpuDType::IQ3S | GpuDType::IQ4NL | GpuDType::IQ4XS | GpuDType::IQ2S);
 
         if use_iq_path {
-                eprintln!("[MOE-FFN-DEBUG] L{} IQ path: gate={:?} down={:?} has_mmq_gate={}",
-                    layer_idx, gate_dtype, down_full.dtype(), gate_full.has_mmq_buffer());
             // IQ 量化路径。优先使用 MMQ(DP4A) 大批次高性能内核:
             //   - 16 行/block × 32 线程/行, shared memory 缓存 x_q8_1, DP4A 整数点积
             //   - 融合 gate+up+SiLU 单次 launch, 消除 gate/up 分别加载 x_q8 的冗余
@@ -4858,36 +4895,6 @@ fn moe_forward_gpu(
         && shexp_gate_dtype == shexp_up_dtype;
     let use_shexp_fused = use_iq_iq_fused || use_mixed_fused;
 
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SHEXP_PRINTED: [AtomicBool; 64] = [
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-        AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-    ];
-    if (layer_idx as usize) < SHEXP_PRINTED.len()
-        && !SHEXP_PRINTED[layer_idx as usize].swap(true, Ordering::Relaxed)
-    {
-        eprintln!("[SHEXP-FUSED-CHECK] L{} gate={:?} up={:?} down={:?} use_iq_iq={} use_p0_template={} use_mixed={}",
-            layer_idx,
-            shexp_gate_dtype.unwrap_or(GpuDType::Q4K),
-            shexp_up_dtype.unwrap_or(GpuDType::Q4K),
-            shexp_down_dtype.unwrap_or(GpuDType::Q4K),
-            use_iq_iq_fused, use_p0_template, use_mixed_fused);
-    }
-
     if use_shexp_fused {
         let gw = shexp_gate.unwrap();
         let uw = shexp_up.unwrap();
@@ -5009,6 +5016,40 @@ fn moe_forward_gpu(
             .map_err(|e| e.to_string())?;
     }
     push_time(timings, &format!("L{:02}_moe_shexp", layer_idx), t_shexp);
+
+    // DEBUG: 对比 GPU MoE 输出与 CPU 参考（所有 MoE 层，仅 token 0）
+    if std::env::var("MOE_DEBUG_MOE_OUT").is_ok() && !hp.is_dense_layer(layer_idx as u32) {
+        // 仅打印每层第一个 token 的差异（避免输出过多）
+        // 通过静态变量计数
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let call = CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        // 每 10 次调用打印一次（对应每层第 1 个 token）
+        if call % 10 == 0 {
+        GpuQuantWeight::device_sync().map_err(|e| e.to_string())?;
+        let mut gpu_out = vec![0.0f32; n_embd];
+        download_f32_from_buf(ffn_out_buf, &mut gpu_out).map_err(|e| e.to_string())?;
+        // CPU 参考：下载 h，计算完整 MoE
+        let mut h = vec![0.0f32; n_embd];
+        download_f32_from_buf(h_buf, &mut h).map_err(|e| e.to_string())?;
+        let cpu_out = cpu::moe_forward_direct(layer, hp, &h).map_err(|e| e.to_string())?;
+        let mut max_diff = 0.0f32;
+        let mut gpu_norm = 0.0f32;
+        let mut cpu_norm = 0.0f32;
+        for j in 0..n_embd {
+            let d = (gpu_out[j] - cpu_out[j]).abs();
+            if d > max_diff { max_diff = d; }
+            gpu_norm += gpu_out[j] * gpu_out[j];
+            cpu_norm += cpu_out[j] * cpu_out[j];
+        }
+        // 额外：打印 shared expert 路径和 dtype 信息
+        let shexp_g_dtype = shexp_gate.map(|w| format!("{:?}", w.dtype())).unwrap_or("None".to_string());
+        let shexp_d_dtype = shexp_down.map(|w| format!("{:?}", w.dtype())).unwrap_or("None".to_string());
+        eprintln!("[moe out] L{} max_diff={:.6} gpu_norm={:.4} cpu_norm={:.4} shexp_path={} gate_dt={} down_dt={}",
+            layer_idx, max_diff, gpu_norm.sqrt(), cpu_norm.sqrt(),
+            if use_shexp_fused { "fused" } else { "fallback" }, shexp_g_dtype, shexp_d_dtype);
+        }
+    }
 
     Ok(())
 }

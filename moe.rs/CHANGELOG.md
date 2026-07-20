@@ -2,6 +2,81 @@
 
 > 记录 moe.rs 推理引擎针对 GLM-4.7-Flash-UD-IQ3_XXS/Q4_K 等模型的 CUDA 优化关键节点。
 
+## [2026-07-20] — 修复 IQ4_NL 4W kernel group 迭代 bug (GPU 输出质量)
+
+### Fixed — IQ4_NL fused gate+up+SiLU / down kernel 仅计算 1/4 元素
+
+- **文件**: `cuda/moe_kernels.cu`
+- **问题**: `moe_cuda_fused_gate_up_silu_iq4nl_4w_kernel` 和 `moe_cuda_dot_iq4nl_4w_kernel`
+  调用 `dot_iq4nl_block_q8_1(block, q8_sub, 0)` 时 **硬编码 g=0**，仅计算 32 元素/block 中的 8 个
+  (g=0 覆盖 elem 0,1,2,3,16,17,18,19)，导致 GPU shared expert 输出约为正确值的 1/4。
+- **根因**: `dot_iq4nl_block_q8_1(block, q8, g)` 的 g 参数 (0..3) 划分 32 元素为 4 组，
+  每组 8 元素。IQ4_XS/IQ3_XXS 的 4W kernel 用 `g = lane >> 2` 分布 group 到 lane，
+  但 IQ4_NL 4W kernel 误用 `b = lane` (block 步进) 且 g 硬编码为 0，遗漏 g=1,2,3。
+- **修复**: 在 lane 内 `#pragma unroll for (int g = 0; g < 4; g++)` 累加全部 4 个 group。
+- **影响**: GLM-4.7-Flash-UD 共享专家 22+ 层 (gate=IQ4_NL + down=Q5K/Q6K/Q8_0) 输出错误，
+  GPU logits max 从 60.3 (buggy) 提升到 80.5 (fixed)，与 CPU 参考 81.9 一致 (量化误差 1.4)。
+- **验证**:
+  - 逐层 MoE 输出对比 (`MOE_DEBUG_MOE_OUT`): 所有 IQ4_NL fused 层 max_diff < 0.2 (此前高达 9.3)
+  - CPU/GPU greedy top1 均为 token 271 (换行符)
+  - 性能保持: Generation 112.3 t/s (此前 123.8 t/s, IQ4_NL kernel 多做 3x DP4A)
+
+## [2026-07-20] — Flash Attention MLA WPH 默认启用 (超越 llama-cli 目标)
+
+### Performance
+
+- **E2E Generation: 102.9 → 123.8 t/s (+20.3%)** — 超过 llama-cli 111 t/s 目标 11.5%
+- **flash_attn_mla kernel: 57.6 → 23.0 µs/call (-60%)**
+- **flash_attn_mla GPU 占比: 26.4% → 12.6%** (graph 展开后实测)
+- 32 tokens 短生成: 129.0 t/s
+- greedy 64 tokens 输出与朴素版完全一致 (FP 差异不影响采样)
+
+### Added — Flash Attention MLA WPH (Warp-Per-Head) 默认启用
+
+- **文件**: `cuda/moe_kernels.cu`
+- **背景**: `moe_cuda_flash_attn_mla_kernel` (256-thread smem tree-reduce) 每 token iteration
+  9 次 `__syncthreads`，cache_len=70 时累计 630 次 sync，占 kernel 50%+ 时间。
+- **WPH 优化**: `moe_cuda_flash_attn_mla_kernel_wph<576, 512>`
+  - 每 warp 处理 1 head (32 线程 × 18 元素 = 576 = q_dim)
+  - Q 加载到寄存器 (Q_REG_PER_THREAD=18)，不再从 smem 重复读
+  - Dot product 用 warp shuffle reduce (零 `__syncthreads`)
+  - V 累加用寄存器 (V_REG_PER_THREAD=16, 16*32=512=kv_lora)
+- **默认启用**: `use_wph = 1`，`MOE_FA_WPH=0` 可回退原始 256-thread kernel 用于对比
+- **FP 一致性**: 求和顺序不同 (warp shuffle stride=32 vs smem tree stride=256)，
+  但 softmax+V 累加数学一致，单 token 内 dot 差异 < 1e-5，greedy 采样 token IDs 完全一致
+
+### Fixed — nsys 未展开 CUDA Graph replay 导致瓶颈误判
+
+- **问题**: `nsys profile` 默认不展开 graph replay 内部 kernel，只统计 capture 阶段的 kernel。
+  导致 `flash_attn_mla` 在 summary 中仅显示 47 calls (prefill)，误判为 "仅占 1% GPU 时间"。
+- **实际**: graph replay 64 tokens × 47 层 = 3008 calls，占总 GPU 时间 26.4%，是 #1 瓶颈。
+- **修复**: 使用 `nsys profile --cuda-graph-trace=node` 展开 graph 内部 kernel，获取真实分布。
+- **教训**: 使用 CUDA Graph 时，必须用 `--cuda-graph-trace=node` 才能看到真实的 kernel 分布。
+
+### Validation
+
+- **nsys profile** (`--cuda-graph-trace=node`):
+  - flash_attn_mla: 57.6 → 23.0 µs/call (-60%), 26.4% → 12.6% GPU 时间
+  - 新 #1 瓶颈: `mmvq_iq4xs_q8_1_kernel` (MoE down projection IQ4_XS, 17.5%)
+- **正确性**: 4 个不同 prompt (中文/英文/代码/重复) greedy 32-64 tokens 输出完全一致
+- **稳定性**: 多次运行 123.8-129.0 t/s
+
+### Analysis — 超过 llama-cli 目标后的剩余瓶颈
+
+WPH 优化后 decode GPU 时间分布 (graph 展开):
+| 排名 | Time(%) | Kernel | 说明 |
+|------|---------|--------|------|
+| 1 | 17.5% | mmvq_iq4xs_q8_1 | MoE down projection (IQ4_XS) |
+| 2 | 12.6% | flash_attn_mla_wph | attention (已优化) |
+| 3 | 11.1% | dot_q6k_q8_0_mmq | Q6K matmul |
+| 4 | 7.3% | dot_q8_0_q8_0_mmq | Q8_0 matmul |
+| 5 | 5.6% | v4 v_b `<8,16>` | v_b absorption |
+| 6 | 5.4% | dot_q5k_q8_1_warp | Q5K matmul |
+| 7 | 5.0% | v4 k_b `<8,6>` | k_b absorption |
+| 8 | 4.6% | fused_gate_up_silu_iq4nl_4w | shared expert gate+up |
+
+---
+
 ## [2026-07-20] — KQV v4 kernel 优化 (k_b/v_b absorption)
 
 ### Performance

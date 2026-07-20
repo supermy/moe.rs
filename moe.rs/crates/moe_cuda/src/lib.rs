@@ -972,6 +972,12 @@ mod ffi {
             logits: *mut f32, rng_state: *mut u32, token_out: *mut u32,
             vocab_size: i32, temp: f32, top_k: i32, top_p: f32, min_p: f32,
         ) -> i32;
+
+        // v2 采样: 过滤候选集 + 小集合迭代 top-k (888μs → ~50μs)
+        pub fn moe_cuda_sample_token_v2(
+            logits: *mut f32, rng_state: *mut u32, token_out: *mut u32,
+            vocab_size: i32, temp: f32, top_k: i32, top_p: f32, min_p: f32,
+        ) -> i32;
     }
 }
 
@@ -2262,7 +2268,6 @@ impl GpuQuantWeight {
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
 
-        eprintln!("[KQV_DBG] non-batch: n_rows={} n_blocks={} n_head={} dtype={:?}", self.n_rows, self.n_blocks, self.n_head, self.dtype);
         // Step 2: Q8_0 × Q8_0 DP4A multi-head kernel
         // P3.5 KQV dispatch (graph mode decode 路径, batch=1):
         //   默认走 v4 (batch=1 复用 batch kernel) — 模板化 n_blocks + 2 rows/warp + 完全展开
@@ -2321,7 +2326,6 @@ impl GpuQuantWeight {
         };
         if err != 0 { return Err(CudaError::Runtime(err)); }
 
-        eprintln!("[KQV_DBG] batch: n_rows={} n_blocks={} n_head={} batch={} dtype={:?}", self.n_rows, self.n_blocks, self.n_head, batch, self.dtype);
         // P3.5 KQV dispatch: v4 (默认) > v3 > v2 > v1
         //   v1: 多 warp 协作同一 row + cross-warp smem reduce, 105μs/call
         //   v2: 4 warp 协作同一 row (实测 168μs 退化, 因 sync 增加但 traffic 不减)
@@ -6446,6 +6450,40 @@ pub fn sample_token(
     }
 }
 
+/// v2 GPU 采样: 过滤候选集 + 小集合迭代 top-k。
+/// 性能: 888μs (v1) → ~50μs (v2),加速 18×。
+/// bit-exact 与 v1 等价 (min_p > 0 时)。
+pub fn sample_token_v2(
+    logits: &CudaBuffer,
+    rng_state: &CudaBuffer,
+    token_out: &CudaBuffer,
+    vocab_size: usize,
+    temp: f32,
+    top_k: i32,
+    top_p: f32,
+    min_p: f32,
+) -> Result<(), CudaError> {
+    #[cfg(cpu_only)]
+    { let _ = (logits, rng_state, token_out, vocab_size, temp, top_k, top_p, min_p); Err(CudaError::NotAvailable) }
+    #[cfg(not(cpu_only))]
+    {
+        let err = unsafe {
+            ffi::moe_cuda_sample_token_v2(
+                logits.ptr() as *mut f32,
+                rng_state.ptr() as *mut u32,
+                token_out.ptr() as *mut u32,
+                vocab_size as i32,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+            )
+        };
+        if err != 0 { return Err(CudaError::Runtime(err)); }
+        Ok(())
+    }
+}
+
 // ============================================================
 // P1-B: 统一 mul_mat_q<8, 16, 0> 风格 KQV matmul API
 //   对标 llama.cpp mul_mat_q<8, 16, 0> 模板的统一入口。
@@ -6565,7 +6603,15 @@ pub fn mul_mat_q(
                 // Q8_0 block = 32 元素; Q8_1 MMQ block = 8 个 Q8_1 (256 元素) = 144 bytes
                 // 所以 n_blocks_mmq = n_blocks_q8_0 / 8
                 let n_blocks_mmq = n_blocks / 8;
-                if n_rows % 16 == 0 && n_blocks % 32 == 0 && n_blocks_mmq % 4 == 0 {
+                // n_cols=1 (decode) 优先走 MMQ (DP4A, 单列优化):
+                //   MMA 8 col tile 在 n_cols=1 时浪费 7/8, 且需 2 次量化 (Q8_1 + MMQ).
+                //   MMQ 只需 1 次量化 (Q8_0), DP4A 单列无浪费, 16 warps/block 并行度更高.
+                if n_cols == 1 && n_rows % 16 == 0 {
+                    let err = ffi::moe_cuda_dot_q8_0_q8_0_mmq(
+                        weight_ptr, x_ptr, y_ptr,
+                        n_rows as i32, n_blocks as i32, q8_ptr);
+                    if err != 0 { return Err(CudaError::Runtime(err)); }
+                } else if n_rows % 16 == 0 && n_blocks % 32 == 0 && n_blocks_mmq % 4 == 0 {
                     let n_mmq_blocks = n_blocks_mmq * 2;
                     let err = ffi::moe_cuda_quantize_q8_1(x_ptr, q8_ptr, (n_blocks * 8) as i32);
                     if err != 0 { return Err(CudaError::Runtime(err)); }

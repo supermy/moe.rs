@@ -1,0 +1,18 @@
+[package]
+name = "moe_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "moe"
+path = "src/main.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["moe/cuda"]
+
+[dependencies]
+moe.workspace = true
+clap.workspace = true
+anyhow.workspace = true
