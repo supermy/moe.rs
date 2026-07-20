@@ -61,7 +61,7 @@ struct Args {
     cache_capacity: usize,
 
     /// 最大生成 token 数。
-    #[arg(short = 'n', long, default_value_t = 64)]
+    #[arg(short = 'n', long, default_value_t = 256)]
     n_predict: usize,
 
     /// 贪婪解码快捷方式（等价于 --temp 0）。
@@ -264,6 +264,17 @@ fn main() -> Result<()> {
     let mut generated = Vec::with_capacity(n_gen);
     let mut stream_state = StreamState { in_think: false };
 
+    // 若 prompt 已以 <|think|> (154841) 结尾, 生成开始即处于 thinking 段,
+    // 需先输出 [Start thinking] 标签并切灰色, 与 llama-cli 行为一致。
+    if !args.no_stream {
+        if prompt_tokens.last() == Some(&154841) {
+            println!();
+            println!("[Start thinking]");
+            print!("\x1b[2m"); // dim/gray
+            stream_state.in_think = true;
+        }
+    }
+
     // 检查是否可用全 GPU decode 路径（CUDA Graph 已捕获）
     #[cfg(feature = "cuda")]
     let use_full_gpu_decode = gpu_model.as_ref().map(|gm| gm.graph_ready).unwrap_or(false);
@@ -417,6 +428,8 @@ struct StreamState {
 }
 
 /// 输出单个 token,根据特殊 token 切换显示模式。返回 true 表示遇到 EOS/`<|end|>`应停止生成。
+/// 与 llama-cli 对齐: thinking 段两端输出 `[Start thinking]` / `[End thinking]` 标签,
+/// thinking 内容以灰色 (ANSI \x1b[2m dim) 显示, 普通回复为默认颜色。
 fn stream_token(tok: &Tokenizer, id: u32, state: &mut StreamState) -> bool {
     // GLM-4.7 特殊 token（与 llama-cli 对齐）
     // 154820: <|end|> (eos)
@@ -434,16 +447,20 @@ fn stream_token(tok: &Tokenizer, id: u32, state: &mut StreamState) -> bool {
             return true;
         }
         154841 => {
-            // <think>: 开始 thinking, 切灰色
+            // <|think|>: 开始 thinking, 输出 [Start thinking] 标签 + 灰色
             if !state.in_think {
-                print!("\n\x1b[2m"); // dim/gray
+                println!();
+                println!("[Start thinking]");
+                print!("\x1b[2m"); // dim/gray
                 state.in_think = true;
             }
         }
         154842 => {
-            // </think>: 结束 thinking, 恢复正常
+            // </s>: 结束 thinking, 恢复正常颜色 + 输出 [End thinking] 标签
             if state.in_think {
                 print!("\x1b[0m");
+                println!();
+                println!("[End thinking]");
                 state.in_think = false;
             }
         }
