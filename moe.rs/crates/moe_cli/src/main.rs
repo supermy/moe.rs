@@ -127,13 +127,35 @@ fn main() -> Result<()> {
 
     eprintln!("[moe] 使用直接量化点积模式（无预反量化）");
 
+    // Tokenizer: 支持 -p 参数动态 tokenize，否则回退到预定义 prompt
+    let tokenizer = Tokenizer::from_gguf(&model.reader).map_err(|e| anyhow::anyhow!(e))?;
+    let prompt_tokens_owned: Vec<u32>;
+    let prompt_tokens: &[u32] = if let Some(ref p) = args.prompt {
+        // 用户指定 prompt: 应用 GLM-4.7 chat template（与 llama-cli 对齐）
+        // 生成结构: <gMASK><|sop|>问答<content>问答<|think|>
+        prompt_tokens_owned =
+            tokenizer.apply_chat_template(&[("user", p.as_str())], true, true);
+        &prompt_tokens_owned
+    } else {
+        // 默认: 预定义 chat template prompt
+        GLM_PROMPT_TOKENS
+    };
+    eprintln!("[moe] Prompt tokens ({}): {:?}", prompt_tokens.len(), prompt_tokens);
+    eprintln!("[moe] Prompt text: {}", tokenizer.decode(prompt_tokens, false));
+
+    let n_gen = args.n_predict;
+    let total_len = prompt_tokens.len() + n_gen;
+
     // GPU 初始化：fit 机制自动分配 CPU/GPU 层
+    // GPU KV cache 容量必须 >= prompt_len + n_gen，否则 decode 阶段 pos 超出
+    // cache_capacity 时会越界写入下一层 KV cache，导致输出退化。
+    // KV cache 开销很小（~0.1MB/token），自动扩展不会导致 OOM。
     #[cfg(feature = "cuda")]
     let mut gpu_model: Option<GpuModel> = if !args.no_gpu {
         eprintln!("[moe] 初始化 GPU（fit 机制）...");
         let t_gpu = Instant::now();
         let config = FitConfig {
-            cache_capacity: args.cache_capacity,
+            cache_capacity: args.cache_capacity.max(total_len),
             ..Default::default()
         };
         match GpuModel::from_weights(&weights, hp, &config) {
@@ -167,24 +189,6 @@ fn main() -> Result<()> {
         sampler.temp, sampler.top_k, sampler.top_p, sampler.min_p, sampler.seed
     );
 
-    // Tokenizer: 支持 -p 参数动态 tokenize，否则回退到预定义 prompt
-    let tokenizer = Tokenizer::from_gguf(&model.reader).map_err(|e| anyhow::anyhow!(e))?;
-    let prompt_tokens_owned: Vec<u32>;
-    let prompt_tokens: &[u32] = if let Some(ref p) = args.prompt {
-        // 用户指定 prompt: 应用 GLM-4.7 chat template（与 llama-cli 对齐）
-        // 生成结构: <gMASK><|sop|>问答<content>问答<|think|>
-        prompt_tokens_owned =
-            tokenizer.apply_chat_template(&[("user", p.as_str())], true, true);
-        &prompt_tokens_owned
-    } else {
-        // 默认: 预定义 chat template prompt
-        GLM_PROMPT_TOKENS
-    };
-    eprintln!("[moe] Prompt tokens ({}): {:?}", prompt_tokens.len(), prompt_tokens);
-    eprintln!("[moe] Prompt text: {}", tokenizer.decode(prompt_tokens, false));
-
-    let n_gen = args.n_predict;
-    let total_len = prompt_tokens.len() + n_gen;
     let mut kv_caches = make_kv_caches(hp, total_len);
     let mut rng = sampler.new_rng();
 

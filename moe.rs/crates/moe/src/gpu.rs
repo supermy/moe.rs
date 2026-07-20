@@ -2624,6 +2624,13 @@ pub fn forward_decode_gpu(
     if !gpu_model.graph_ready {
         return Err("forward_decode_gpu: graph not ready".to_string());
     }
+    // 防止 KV cache 越界写入：pos 必须小于 cache_capacity，否则会覆盖下一层缓存
+    if pos >= gpu_model.cache_capacity {
+        return Err(format!(
+            "forward_decode_gpu: pos ({}) >= cache_capacity ({}), KV cache overflow",
+            pos, gpu_model.cache_capacity
+        ));
+    }
 
     // 1. GPU embedding lookup（dequantize_row → x_next_buf）
     //    若 GPU dequant 不支持 IQ dtype，回退到 CPU + H2D
@@ -2702,6 +2709,13 @@ pub fn forward_decode_gpu_sampled(
     }
     if gpu_model.gpu_sampler.is_none() {
         return Err("forward_decode_gpu_sampled: gpu_sampler not configured".to_string());
+    }
+    // 防止 KV cache 越界写入：pos 必须小于 cache_capacity，否则会覆盖下一层缓存
+    if pos >= gpu_model.cache_capacity {
+        return Err(format!(
+            "forward_decode_gpu_sampled: pos ({}) >= cache_capacity ({}), KV cache overflow",
+            pos, gpu_model.cache_capacity
+        ));
     }
 
     // 1. GPU embedding lookup（dequantize_row → x_next_buf）
