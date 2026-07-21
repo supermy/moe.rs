@@ -1,0 +1,22 @@
+[package]
+name = "moe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+moe_cuda = { workspace = true, optional = true }
+
+[features]
+default = ["cuda"]
+# CUDA 后端：链接 moe_cuda，启用 GPU 异构推理
+cuda = ["dep:moe_cuda"]
+# 纯 CPU 构建：仅参考/调试路径，不依赖 CUDA 工具链
+cpu-only = []

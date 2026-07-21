@@ -1,0 +1,11 @@
+[package]
+name = "moe_cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+# build.rs 手动调用 nvcc，不依赖 cc crate

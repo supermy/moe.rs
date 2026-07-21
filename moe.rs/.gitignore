@@ -1,0 +1,7 @@
+/target
+/cuda/*.o
+/cuda/*.so
+/cuda/*.a
+/misc/
+*.log
+*.exp

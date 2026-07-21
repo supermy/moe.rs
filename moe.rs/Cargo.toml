@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moe",
+    "crates/moe_cuda",
+    "crates/moe_cli",
+    "crates/moe_server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+
+[workspace.dependencies]
+moe = { path = "crates/moe", default-features = false }
+moe_cuda = { path = "crates/moe_cuda" }
+
+memmap2 = "0.9"
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
+parking_lot = "0.12"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+regex = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+# CPU 参考路径保留调试信息，便于排查数值漂移
+[profile.dev]
+opt-level = 1
