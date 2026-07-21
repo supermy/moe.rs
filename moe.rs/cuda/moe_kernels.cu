@@ -13850,7 +13850,15 @@ __global__ void moe_cuda_sample_token_kernel(
     if (tid == 0) {
         int n_cand = k;
 
-        // ---- Step 2: Top-p (float cum_sum, float cum, 与 llama.cpp 一致) ----
+        // ---- Step 2: Temp scaling (logit /= temp, llama.cpp 顺序: temp 在 top_p 之前) ----
+        // 对 top_p 的 softmax 有影响: temp<1 使分布更尖锐, top_p 保留更少 token
+        if (temp != 1.0f) {
+            for (int i = 0; i < n_cand; i++) {
+                topk_val[i] /= temp;
+            }
+        }
+
+        // ---- Step 3: Top-p (float cum_sum, float cum, 与 llama.cpp 一致, 基于 temp-scaled logits) ----
         if (top_p < 1.0f && n_cand > 1) {
             float max_logit = topk_val[0];
             float probs[MOE_MAX_TOP_K];
@@ -13875,7 +13883,7 @@ __global__ void moe_cuda_sample_token_kernel(
             n_cand = last_idx;
         }
 
-        // ---- Step 3: Min-p (threshold = max_logit + logf(min_p)) ----
+        // ---- Step 4: Min-p (threshold = max_logit + logf(min_p), 基于 temp-scaled logits) ----
         if (min_p > 0.0f && n_cand > 1) {
             float max_logit = topk_val[0];
             float threshold = max_logit + logf(min_p);
@@ -13888,13 +13896,6 @@ __global__ void moe_cuda_sample_token_kernel(
                 }
             }
             n_cand = write_idx;
-        }
-
-        // ---- Step 4: Temp scaling (logit /= temp) ----
-        if (temp != 1.0f) {
-            for (int i = 0; i < n_cand; i++) {
-                topk_val[i] /= temp;
-            }
         }
 
         // ---- Step 5: Dist (float probs, double sum, 与 llama.cpp dist_apply 一致) ----
@@ -14132,7 +14133,15 @@ __global__ void moe_cuda_sample_token_kernel_v2(
     if (tid == 0) {
         int n_cand = n_topk;
 
-        // ---- Step 2: Top-p (float cum_sum, 与 llama.cpp 一致) ----
+        // ---- Step 2: Temp scaling (logit /= temp, llama.cpp 顺序: temp 在 top_p 之前) ----
+        // 对 top_p 的 softmax 有影响: temp<1 使分布更尖锐, top_p 保留更少 token
+        if (temp != 1.0f) {
+            for (int i = 0; i < n_cand; i++) {
+                topk_val[i] /= temp;
+            }
+        }
+
+        // ---- Step 3: Top-p (float cum_sum, 与 llama.cpp 一致, 基于 temp-scaled logits) ----
         if (top_p < 1.0f && n_cand > 1) {
             float max_logit = topk_val[0];
             float probs[MOE_MAX_TOP_K];
@@ -14157,7 +14166,7 @@ __global__ void moe_cuda_sample_token_kernel_v2(
             n_cand = last_idx;
         }
 
-        // ---- Step 3: Min-p (threshold = max_logit + logf(min_p)) ----
+        // ---- Step 4: Min-p (threshold = max_logit + logf(min_p), 基于 temp-scaled logits) ----
         if (min_p > 0.0f && n_cand > 1) {
             float max_logit = topk_val[0];
             float threshold = max_logit + logf(min_p);
@@ -14170,13 +14179,6 @@ __global__ void moe_cuda_sample_token_kernel_v2(
                 }
             }
             n_cand = write_idx;
-        }
-
-        // ---- Step 4: Temp scaling (logit /= temp) ----
-        if (temp != 1.0f) {
-            for (int i = 0; i < n_cand; i++) {
-                topk_val[i] /= temp;
-            }
         }
 
         // ---- Step 5: Dist (float probs, double sum, 与 llama.cpp dist_apply 一致) ----
